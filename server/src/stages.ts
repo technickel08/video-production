@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { voiceBrief } from './voices.ts';
+import { voiceBrief, voicePool } from './voices.ts';
 import { playbookText } from './learning.ts';
 import { skillStyleText, styleInfo, extraSkillsText, STYLE_PREFIX } from './skills.ts';
 import path from 'node:path';
@@ -9,6 +9,8 @@ import { runClaude, describeEvent, type ClaudeResult } from './claude.ts';
 import { probe, ffmpeg, loudness } from './tools.ts';
 import { styleListText, listStyles } from './styles.ts';
 import { logLine } from './events.ts';
+import { renderScenes, finishFilm } from './render.ts';
+import { ensureLocalFile, ensureFilmFolder } from './storage.ts';
 
 export interface StageCtx {
   video: Video;
@@ -36,10 +38,12 @@ function template(name: string, vars: Record<string, string | number>) {
 }
 
 function projectVars(p: Project, v: Video) {
+  // After the script step, the voice it picked from the shortlist is fixed for the rest of the video.
+  const chosen = v.stage === 'research' || v.stage === 'script' ? undefined : readJson(path.join(videoDir(v.project_id, v.id), 'metadata.json'))?.voice;
   return {
     name: p.name, niche: p.niche, audience: p.audience || 'general', language: p.language, format: p.format,
     duration_sec: p.duration_sec, aspect_ratio: p.aspect_ratio, notes: p.notes || 'none',
-    voice: voiceBrief(p), music: p.music ? (p.music_mood.trim() ? `yes — mood: ${p.music_mood.trim()}` : 'yes') : 'no', captions: yes(p.captions),
+    voice: voiceBrief(p, chosen), music: p.music ? (p.music_mood.trim() ? `yes — mood: ${p.music_mood.trim()}` : 'yes') : 'no', captions: yes(p.captions),
     styles: p.styles.length ? p.styles.join(', ') : 'any',
     focus: p.focus.trim() ? `- Current focus for this channel (chosen from past results): ${p.focus.trim()} — prefer topics within it.` : '',
     revision: v.note ? `## Revision requested\nThe previous attempt was not accepted. Fix these points:\n${v.note}\n` : '',
@@ -117,8 +121,14 @@ async function script(ctx: StageCtx): Promise<StageResult> {
   const meta = readJson(path.join(dir, 'metadata.json'));
   if (!meta?.title || !meta?.style) return { ok: false, error: 'script did not produce a valid metadata.json (title and style are required)' };
   run('UPDATE videos SET title=?, updated_at=? WHERE id=?', String(meta.title).slice(0, 120), now(), v.id);
+  // With a shortlist of voices, keep Claude's pick if it is on the list; otherwise choose one from the list.
+  const pool = p.voice ? voicePool(p) : [];
+  if (pool.length > 1 && !pool.some((x) => x.id === meta.voice)) {
+    meta.voice = pool[Math.floor(Math.random() * pool.length)].id;
+    ctx.log(`Script did not pick a voice from the shortlist — using ${meta.voice}`);
+  } else if (!pool.length) delete meta.voice;
   // Record how this video was made, so the analyst can compare like with like later.
-  meta.made_with = { voice_name: p.voice_name || 'auto', voice_speed: p.voice_speed || 'auto', voice_style: p.voice_style, music_mood: p.music_mood,
+  meta.made_with = { voice_name: p.voice_name || meta.voice || 'auto', voice_speed: p.voice_speed || 'auto', voice_style: p.voice_style, music_mood: p.music_mood,
     target_sec: p.duration_sec, focus: p.focus, production_step: p.production_step, trial: !!p.next_style };
   fs.writeFileSync(path.join(dir, 'metadata.json'), JSON.stringify(meta, null, 2));
   if (p.next_style) run('UPDATE projects SET next_style=NULL WHERE id=?', p.id);
@@ -163,10 +173,16 @@ function findFilm(filmDir: string): string | null {
 }
 
 /** When the film folder already holds work, tell Claude to build on it instead of starting again. */
-function resumeNote(filmDir: string, revising: boolean): string {
+function resumeNote(filmDir: string, revising: boolean, serverRender: boolean): string {
   const entries = fs.existsSync(filmDir) ? fs.readdirSync(filmDir).filter((f) => !f.startsWith('.') && f !== 'node_modules') : [];
   if (!entries.length) return '';
   const finished = entries.includes('film.mp4');
+  if (finished && revising && serverRender && entries.includes('scenes.json')) return `## Revise, do not rebuild
+The film in \`${filmDir}\` is complete and was rendered scene by scene from \`scenes.json\`. Change only what the fix list above needs: edit the code of the affected scenes and check them with stills. Reuse the voice lines, music and every other scene exactly as they are. Do not re-read the guides unless a fix needs them.
+- Write \`rerender.json\` with the ids of the scenes you changed, e.g. \`["s03", "s07"]\` (or \`"all"\` if a change affects every scene, such as a global colour or font). The server also detects changed scenes by itself, but list them anyway.
+- Keep scene ids and start times unless a fix needs new timing: every scene whose timing moves is redrawn, so prefer fixes that keep the timeline (for example, a reworded voice line of the same length).
+- Do not render; the server redraws the changed scenes and rebuilds \`film.mp4\` with your \`build.sh\`. Audio-only or subtitle-only fixes need no redraw at all: just update the mix or \`film.srt\` inputs that \`build.sh\` uses.
+`;
   if (finished && revising) return `## Revise, do not rebuild
 The film in \`${filmDir}\` is complete. Change only what the fix list above needs: edit the affected scenes, re-render only those, then rebuild the final file and re-run the checks. Reuse the voice lines, music and every other scene exactly as they are. Do not re-read the guides unless a fix needs them.
 `;
@@ -180,6 +196,8 @@ Before anything else, list that folder and read its treatment and storyboard to 
 async function produce(ctx: StageCtx): Promise<StageResult> {
   const { project: p, video: v, dir } = ctx;
   const filmDir = path.join(dir, 'film');
+  // A published video's film folder may have been moved to S3 to save space: bring it back to revise it.
+  if (!fs.existsSync(filmDir) && await ensureFilmFolder(v.id).catch((e) => { ctx.log(`Could not restore the film folder from S3: ${e.message}`); return false; })) ctx.log('Film folder brought back from S3');
   fs.mkdirSync(filmDir, { recursive: true });
   run('UPDATE videos SET produce_attempts=produce_attempts+1 WHERE id=?', v.id);
   const meta = readJson(path.join(dir, 'metadata.json')) || {};
@@ -200,7 +218,7 @@ async function produce(ctx: StageCtx): Promise<StageResult> {
       skill_name: info.skill?.name ?? 'lemo-opuscar', skill_source: info.skill?.repo ?? '', skill_version: info.skill?.ref?.slice(0, 7) ?? '',
       extra_skills: extra.text,
       film_dir: filmDir, video_dir: dir, resolution: RESOLUTION[p.aspect_ratio] || p.aspect_ratio,
-      resume: resumeNote(filmDir, !!v.note),
+      resume: resumeNote(filmDir, !!v.note, !info.skill),
       production: p.production_step && fs.existsSync(path.join(dir, 'production.md'))
         ? `- Production design: read \`${path.join(dir, 'production.md')}\` (data in \`production.json\`) and follow it — palette, cast and costumes, sets, the scene list and the continuity rules. The owner approved it; depart from it only where the style's own rules make something impossible, and say so in the treatment.`
         : '',
@@ -210,8 +228,49 @@ async function produce(ctx: StageCtx): Promise<StageResult> {
     if (!r.ok) return r;
   }
 
+  if (!mock() && !styleInfo(meta.style || 'any').skill) {
+    // Lemo-Opuscar films: Claude builds the film; the Render step draws it.
+    const missing = ['index.html', 'scenes.json', 'build.sh'].filter((f) => !fs.existsSync(path.join(filmDir, f)));
+    if (missing.length) return { ok: false, error: `the film is not ready to render: ${missing.join(', ')} missing in the film folder` };
+    ctx.log('Film built — the Render step draws it next');
+  }
+  return { ok: true };
+}
+
+/** Lemo-Opuscar films hand the server a scene list; other skills render their own film during Produce. */
+const rendersOnServer = (filmDir: string) => fs.existsSync(path.join(filmDir, 'scenes.json')) && fs.existsSync(path.join(filmDir, 'build.sh'));
+
+// ─── Render ──────────────────────────────────────────────────────────────────
+async function render(ctx: StageCtx): Promise<StageResult> {
+  const { project: p, dir } = ctx;
+  const filmDir = path.join(dir, 'film');
+  await ensureFilmFolder(ctx.video.id).catch((e) => ctx.log(`Could not restore the film folder from S3: ${e.message}`));
+  if (!mock() && rendersOnServer(filmDir)) {
+    const spec = readJson(path.join(filmDir, 'scenes.json')) || {};
+    const fps = Number(spec.fps) > 0 ? Number(spec.fps) : 24;
+    const size = (RESOLUTION[p.aspect_ratio] || '1080×1920').replace('×', 'x');
+    const req = readJson(path.join(filmDir, 'rerender.json'));
+    const force: string[] = req === 'all' || req?.scenes === 'all' ? ['all'] : (Array.isArray(req) ? req : req?.scenes ?? []).map(String);
+    const started = Date.now();
+    ctx.log(`Drawing the film at ${size}, ${fps} fps${force.length ? ` (asked to redraw: ${force.join(', ')})` : ''}`);
+    let last = 0;
+    const r = await renderScenes(filmDir, { fps, size, force, onLine: (l) => {
+      // Scene and summary lines always; progress lines at most once a minute.
+      if (/^progress /.test(l)) { if (Date.now() - last < 60_000) return; last = Date.now(); }
+      if (/^(scenes:|scene |progress |checking |done |render:|\[pageerror\]|\[page\])/.test(l)) ctx.log(l);
+    } });
+    if (!r.ok) return { ok: false, error: `render: ${r.error}` };
+    fs.rmSync(path.join(filmDir, 'rerender.json'), { force: true });
+    ctx.log('Picture drawn — mixing audio, adding subtitles');
+    fs.rmSync(path.join(filmDir, 'film.mp4'), { force: true });
+    const b = await finishFilm(filmDir, (l) => { if (/error|warn|LUFS|failed|done/i.test(l)) ctx.log(l.slice(0, 300)); });
+    if (!b.ok) return { ok: false, error: `build.sh: ${b.error}` };
+    const film = path.join(filmDir, 'film.mp4');
+    if (!fs.existsSync(film) || fs.statSync(film).mtimeMs < started) return { ok: false, error: 'build.sh finished but did not write film/film.mp4' };
+  }
+
   const film = findFilm(filmDir);
-  if (!film) return { ok: false, error: 'the skill finished but no .mp4 was found in the film folder' };
+  if (!film) return { ok: false, error: 'no .mp4 was found in the film folder' };
   fs.copyFileSync(film, path.join(dir, 'final.mp4'));
   const poster = path.join(filmDir, 'poster.jpg');
   if (fs.existsSync(poster)) fs.copyFileSync(poster, path.join(dir, 'poster.jpg'));
@@ -226,6 +285,7 @@ async function produce(ctx: StageCtx): Promise<StageResult> {
 async function check(ctx: StageCtx): Promise<StageResult> {
   const { project: p, dir } = ctx;
   const file = path.join(dir, 'final.mp4');
+  await ensureLocalFile(ctx.video.id, 'final.mp4').catch((e) => ctx.log(`Could not bring final.mp4 back from S3: ${e.message}`));
   if (!fs.existsSync(file)) return { ok: false, error: 'final.mp4 is missing' };
 
   const info = await probe(file);
@@ -267,7 +327,7 @@ async function check(ctx: StageCtx): Promise<StageResult> {
   return { ok: true };
 }
 
-export const RUNNERS: Record<string, (ctx: StageCtx) => Promise<StageResult>> = { research, script, production, produce, check };
+export const RUNNERS: Record<string, (ctx: StageCtx) => Promise<StageResult>> = { research, script, production, produce, render, check };
 
 export function makeCtx(video: Video, project: Project, runId: number): StageCtx {
   const dir = videoDir(project.id, video.id);

@@ -23,14 +23,47 @@ export async function handleCallback(code: string): Promise<number[]> {
   const short = await jsonFetch(`${GRAPH()}/oauth/access_token?${new URLSearchParams({ client_id: creds().id, client_secret: creds().secret, redirect_uri: redirectUri('instagram'), code })}`);
   const long = await jsonFetch(`${GRAPH()}/oauth/access_token?${new URLSearchParams({ grant_type: 'fb_exchange_token', client_id: creds().id, client_secret: creds().secret, fb_exchange_token: short.access_token })}`);
   const tokens: Tokens = { access_token: long.access_token, expires_at: Date.now() + (long.expires_in ?? 60 * 86400) * 1000 };
-  const pages = await jsonFetch(`${GRAPH()}/me/accounts?${new URLSearchParams({ fields: 'name,instagram_business_account{id,username}', access_token: tokens.access_token })}`);
-  const ids: number[] = [];
-  for (const p of pages.data ?? []) {
+  const pages = await listPages(tokens.access_token);
+  const ids: number[] = [], found: string[] = [], noIg: string[] = [];
+  for (const p of pages.values()) {
     const ig = p.instagram_business_account;
-    if (ig?.id) ids.push(upsertChannel('instagram', ig.id, `@${ig.username ?? ig.id}`, tokens));
+    if (ig?.id) { ids.push(upsertChannel('instagram', ig.id, `@${ig.username ?? ig.id}`, tokens)); found.push(`@${ig.username ?? ig.id}`); }
+    else noIg.push(p.name);
   }
-  if (!ids.length) throw new Error('No Instagram Business/Creator account is linked to your Facebook Pages');
+  lastNote = [
+    `Meta shared ${pages.size} Facebook Page${pages.size === 1 ? '' : 's'} with this app${found.length ? ` (Instagram: ${found.join(', ')})` : ''}.`,
+    noIg.length ? `No Instagram account linked to: ${noIg.join(', ')}.` : '',
+    'Missing an account? It must be a Professional (Business/Creator) account linked to a Facebook Page, and that Page must be ticked in Meta’s sign-in screen (press “Edit previous settings” there).',
+  ].filter(Boolean).join(' ');
+  console.log(`[oauth instagram] ${lastNote}`);
+  if (!ids.length) throw new Error(`No Instagram Business/Creator account is linked to the Facebook Pages you shared. ${lastNote}`);
   return ids;
+}
+
+let lastNote = '';
+/** What the last sign-in found, shown on the Channels page so a missing account can be explained. */
+export const connectNote = () => lastNote;
+
+type Page = { id: string; name: string; instagram_business_account?: { id: string; username?: string } };
+/** Every Page the token can see: the user's own (all result pages), plus Pages owned or managed by their business portfolios. */
+async function listPages(access_token: string): Promise<Map<string, Page>> {
+  const fields = 'id,name,instagram_business_account{id,username}';
+  const out = new Map<string, Page>();
+  const collect = async (url: string, max = 20) => {
+    for (let i = 0; url && i < max; i++) {
+      const r = await jsonFetch(url);
+      for (const p of r.data ?? []) if (!out.has(p.id) || p.instagram_business_account) out.set(p.id, p);
+      url = r.paging?.next ?? '';
+    }
+  };
+  await collect(`${GRAPH()}/me/accounts?${new URLSearchParams({ fields, limit: '100', access_token })}`);
+  try {
+    const biz = await jsonFetch(`${GRAPH()}/me/businesses?${new URLSearchParams({ fields: 'id,name', limit: '100', access_token })}`);
+    for (const b of biz.data ?? []) for (const edge of ['owned_pages', 'client_pages']) {
+      await collect(`${GRAPH()}/${b.id}/${edge}?${new URLSearchParams({ fields, limit: '100', access_token })}`).catch((e) => console.warn(`[oauth instagram] ${b.name} ${edge}: ${e.message}`));
+    }
+  } catch (e: any) { console.warn(`[oauth instagram] business portfolios: ${e.message}`); }
+  return out;
 }
 
 /** Long-lived tokens last ~60 days; refresh them when less than 10 days remain. */

@@ -88,14 +88,27 @@ export async function voicePreview(id: string, speed: number): Promise<string> {
   return wav;
 }
 
-/** The narration brief handed to the produce step. */
-export function voiceBrief(p: { voice: boolean; voice_name: string; voice_speed: number; voice_style: string }): string {
+const describe = (v: Voice) => `\`${v.id}\` (${v.name}, ${v.gender.toLowerCase()}, ${v.accent}${v.hint ? `, ${v.hint}` : ''}) with "lang": "${v.lang}"`;
+
+/** The project's shortlist of voices for Claude to pick from (only when no single voice is fixed). */
+export const voicePool = (p: { voice_name: string; voice_pool?: string[] }) =>
+  p.voice_name ? [] : (p.voice_pool ?? []).map(voiceById).filter((v): v is Voice => !!v);
+
+/**
+ * The narration brief handed to the script, production and produce steps.
+ * `chosen` is the voice the script step picked from the project's shortlist (metadata.json "voice"); once set it is fixed.
+ */
+export function voiceBrief(p: { voice: boolean; voice_name: string; voice_speed: number; voice_style: string; voice_pool?: string[] }, chosen?: string): string {
   if (!p.voice) return 'none — no narration';
   const parts: string[] = [];
-  const v = p.voice_name ? voiceById(p.voice_name) : undefined;
-  parts.push(v
-    ? `yes. Narrator: Kokoro voice \`${v.id}\` (${v.name}, ${v.gender.toLowerCase()}, ${v.accent}) with "lang": "${v.lang}" — use exactly this voice for every line, do not cast another`
-    : 'yes. Narrator: cast the voice that best fits this film');
+  const pool = voicePool(p);
+  const fixed = p.voice_name ? voiceById(p.voice_name) : chosen && pool.some((v) => v.id === chosen) ? voiceById(chosen) : undefined;
+  parts.push(fixed
+    ? `yes. Narrator: Kokoro voice ${describe(fixed)} — use exactly this voice for every line, do not cast another`
+    : pool.length > 1
+      ? `yes. Narrator: pick ONE Kokoro voice from the owner's shortlist that best fits this film's topic, tone and audience: ${pool.map(describe).join('; ')}. `
+        + 'Write the chosen voice id as "voice" in metadata.json, and use only that voice for every line'
+      : 'yes. Narrator: cast the voice that best fits this film');
   if (p.voice_speed) parts.push(`speaking speed ${p.voice_speed} (the "speed" value in lines.json)`);
   if (p.voice_style.trim()) parts.push(`delivery: ${p.voice_style.trim()}`);
   return parts.join('; ');

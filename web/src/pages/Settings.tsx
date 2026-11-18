@@ -67,8 +67,17 @@ export default function Settings() {
                 ))}
               </div>
             </div>
-            <div><label className="label">Max time per video render (minutes)</label>
+            <div><label className="label">Max time for Claude to build a film (minutes)</label>
               <input type="number" min={20} max={600} className="input" defaultValue={s.produce_timeout_min ?? 180} onBlur={(e) => save({ produce_timeout_min: Number(e.target.value) })} /></div>
+            <div><label className="label">Max time to render a film (minutes)</label>
+              <input type="number" min={30} max={2880} className="input" defaultValue={s.render_timeout_min ?? 720} onBlur={(e) => save({ render_timeout_min: Number(e.target.value) })} /></div>
+            <div><label className="label">Render workers (0 = one per CPU core, up to 6)</label>
+              <input type="number" min={0} max={32} className="input" defaultValue={s.render_workers ?? 0} onBlur={(e) => save({ render_workers: Number(e.target.value) })} /></div>
+            <div><label className="label">Graphics for rendering</label>
+              <select className="input" value={s.render_gl ?? ''} onChange={(e) => save({ render_gl: e.target.value })}>
+                <option value="">As each film asks (default)</option><option value="swiftshader">CPU only (no graphics card)</option>
+                <option value="vulkan">GPU — Vulkan (Linux with NVIDIA drivers)</option><option value="gl">GPU — OpenGL</option><option value="metal">GPU — Metal (Mac)</option>
+              </select></div>
             <div className="sm:col-span-2"><label className="label">Claude Code path (optional — found automatically)</label>
               <input className="input" defaultValue={s.claude_path ?? ''} placeholder="/path/to/claude" onBlur={(e) => e.target.value !== (s.claude_path ?? '') && save({ claude_path: e.target.value })} /></div>
           </div>
@@ -211,7 +220,11 @@ function StorageSection({ s, onSave }: { s: Record<string, any>; onSave: (p: Rec
         <Button size="sm" disabled={!s.s3_bucket} loading={busy === 'sync'} onClick={() => call('sync', '/storage/sync', (r) => `Uploaded ${r.files} file(s) from ${r.videos} video(s) and backed up the database`)}>Upload everything now</Button>
         <Button size="sm" disabled={!s.s3_bucket} loading={busy === 'restore'} onClick={() => call('restore', '/storage/restore', (r) => `Restored ${r.files} missing file(s) from S3`)}>Restore missing files</Button>
       </div>
-      <p className="mt-2 text-xs text-zinc-500">The working film folder and step logs stay on this disk. The file that encrypts your channel sign-ins (<code>data/secret.key</code>) is never uploaded.</p>
+      <label className="mt-3 flex items-start gap-2 text-sm">
+        <input type="checkbox" className="mt-1" disabled={!s.s3_bucket} checked={s.offload_published !== false} onChange={(e) => onSave({ offload_published: e.target.checked })} />
+        <span>Free disk space after publishing<span className="block text-xs text-zinc-500">Once a video is published, its film folder is zipped to S3 (without renders, which can be redrawn) and its final video is kept only in S3. Both are checked in S3 before anything is deleted here. The dashboard still plays the video from S3, and redoing the video brings the files back.</span></span>
+      </label>
+      <p className="mt-2 text-xs text-zinc-500">Until a video is published, its working film folder and step logs stay on this disk. Step logs always do. The file that encrypts your channel sign-ins (<code>data/secret.key</code>) is never uploaded.</p>
     </Section>
   );
 }

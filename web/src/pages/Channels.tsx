@@ -17,10 +17,12 @@ export default function Channels() {
   const [params, setParams] = useSearchParams();
   const { busy, run } = useAction();
   const [error, setError] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
 
   useEffect(() => {
     const err = params.get('error'); const ok = params.get('connected');
     if (err) setError(err);
+    if (params.get('note')) setNote(params.get('note'));
     if (ok) { setError(null); toast(`Connected ${ok} account${ok === '1' ? '' : 's'}. Link ${ok === '1' ? 'it' : 'them'} to a project to start posting.`); }
     if (err || ok) setParams({}, { replace: true });
   }, [params, setParams]);
@@ -28,6 +30,12 @@ export default function Channels() {
   return (
     <>
       <PageHeader title="Channels" subtitle="Connect the accounts videos are published to, then link them to projects." />
+      {note && (
+        <div className="mb-4 flex items-start gap-3 rounded-xl bg-zinc-50 px-4 py-3 text-sm text-zinc-700 ring-1 ring-zinc-200 dark:bg-zinc-800/60 dark:text-zinc-200 dark:ring-zinc-700">
+          <div className="flex-1">{note}</div>
+          <button onClick={() => setNote(null)} className="text-xs underline">Dismiss</button>
+        </div>
+      )}
       {error && (
         <div className="mb-4 flex items-start gap-3 rounded-xl bg-red-50 px-4 py-3 text-sm text-red-800 ring-1 ring-red-200 dark:bg-red-500/10 dark:text-red-200 dark:ring-red-500/20">
           <div className="flex-1"><b>Connecting failed:</b> {error}</div>

@@ -137,6 +137,7 @@ addColumn('projects', 'focus', `TEXT NOT NULL DEFAULT ''`);
 addColumn('projects', 'analyzed_at', `TEXT`);
 addColumn('projects', 'next_style', `TEXT`);
 addColumn('projects', 'extra_skills', `TEXT NOT NULL DEFAULT '[]'`);
+addColumn('projects', 'voice_pool', `TEXT NOT NULL DEFAULT '[]'`);
 
 export const VISIBILITIES = ['public', 'unlisted', 'private'] as const;
 export type Visibility = (typeof VISIBILITIES)[number];
@@ -153,6 +154,8 @@ export interface Project {
   notes: string; post_times: string[]; post_days: number[]; daily_cap: number; autopilot: boolean;
   auto_publish: boolean; active: boolean; created_at: string; channel_ids: number[]; visibility: Visibility;
   voice_name: string; voice_speed: number; voice_style: string; music_mood: string;
+  /** Voices Claude may choose from for each video (used when voice_name is empty). */
+  voice_pool: string[];
   production_step: boolean; review_steps: boolean;
   adapt_mode: 'ask' | 'auto'; focus: string; analyzed_at: string | null; next_style: string | null; extra_skills: string[];
 }
@@ -161,7 +164,7 @@ export interface Video {
   error: string | null; note: string | null; produce_attempts: number; retry_at: string | null; archived_from: string | null;
   scheduled_at: string | null; created_at: string; updated_at: string; visibility: Visibility;
 }
-export const STAGES = ['research', 'script', 'production', 'produce', 'check', 'approval', 'publish', 'done'] as const;
+export const STAGES = ['research', 'script', 'production', 'produce', 'render', 'check', 'approval', 'publish', 'done'] as const;
 export type Stage = (typeof STAGES)[number];
 export type Status =
   | 'queued' | 'running' | 'waiting_usage' | 'failed' | 'awaiting_review' | 'awaiting_approval'
@@ -171,7 +174,7 @@ const bool = (v: unknown) => v === 1 || v === true;
 export function toProject(r: Row): Project {
   return {
     ...r,
-    styles: JSON.parse(r.styles), post_times: JSON.parse(r.post_times), post_days: JSON.parse(r.post_days), extra_skills: JSON.parse(r.extra_skills || '[]'),
+    styles: JSON.parse(r.styles), post_times: JSON.parse(r.post_times), post_days: JSON.parse(r.post_days), extra_skills: JSON.parse(r.extra_skills || '[]'), voice_pool: JSON.parse(r.voice_pool || '[]'),
     voice: bool(r.voice), music: bool(r.music), captions: bool(r.captions), autopilot: bool(r.autopilot),
     auto_publish: bool(r.auto_publish), active: bool(r.active),
     production_step: bool(r.production_step), review_steps: bool(r.review_steps),

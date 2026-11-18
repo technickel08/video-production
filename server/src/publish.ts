@@ -1,6 +1,7 @@
-import { all, get, run, now, getSetting, updateVideo } from './db.ts';
+import { all, get, run, now, getSetting, updateVideo, getProject, type Project } from './db.ts';
 import { changed, notify } from './events.ts';
-import { approve } from './pipeline.ts';
+import { approve, nextSlot } from './pipeline.ts';
+import { ensureLocalFile } from './storage.ts';
 import { loadPostCtx, type Channel, type PostCtx, type PublishResult, type Stats, type Deep } from './publishers/common.ts';
 import * as youtube from './publishers/youtube.ts';
 import * as instagram from './publishers/instagram.ts';
@@ -12,6 +13,8 @@ interface Publisher {
   publish: (ctx: PostCtx) => Promise<PublishResult>;
   stats: (c: Channel, ids: string[]) => Promise<Record<string, Stats>>;
   deep?: (c: Channel, id: string) => Promise<Deep>;
+  /** Explanation of what the last sign-in found (e.g. which Pages had no Instagram account). */
+  connectNote?: () => string;
   /** Upload ahead of time (platform schedules it) vs. post exactly at the scheduled time. */
   uploadsAhead: boolean;
 }
@@ -69,6 +72,8 @@ export async function publishTick() {
       run(`UPDATE posts SET status='uploading', error=NULL WHERE id=?`, p.id);
       changed('video', p.video_id);
       try {
+        // An older video posted to a newly added channel may have had its file moved to S3.
+        if (!(await ensureLocalFile(p.video_id, 'final.mp4'))) throw new Error('The video file final.mp4 is missing on this computer and in S3');
         const res = await pub.publish(loadPostCtx(p.id));
         run(`UPDATE posts SET status=?, external_id=?, url=?, published_at=? WHERE id=?`,
           res.published ? 'published' : 'scheduled', res.externalId, res.url, res.published ? now() : null, p.id);
@@ -82,6 +87,81 @@ export async function publishTick() {
     run(`UPDATE posts SET status='published', published_at=scheduled_at WHERE status='scheduled' AND scheduled_at<=?`, now());
     rollUp();
   } finally { publishing = false; }
+}
+
+// ─── Posting already-published videos to channels added later ──────────────
+type ChannelRow = { id: number; platform: string; name: string };
+
+/** Project channels this video is not on yet (no post, or only a failed one). Instagram only takes public videos. */
+export function missingChannels(videoId: number): ChannelRow[] {
+  const v = get<{ project_id: number; visibility: string }>('SELECT project_id, visibility FROM videos WHERE id=?', videoId);
+  if (!v) return [];
+  return all<ChannelRow>(`SELECT c.id, c.platform, c.name FROM channels c JOIN project_channels pc ON pc.channel_id=c.id
+      WHERE pc.project_id=? AND c.status='connected'
+        AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.video_id=? AND p.channel_id=c.id AND p.status<>'failed') ORDER BY c.id`, v.project_id, videoId)
+    .filter((c) => v.visibility === 'public' || c.platform !== 'instagram');
+}
+
+/** Videos that can be sent to more channels: published ones, or ones partly out with the rest scheduled. */
+const isOut = (videoId: number) => {
+  const v = get<{ status: string; stage: string }>('SELECT status, stage FROM videos WHERE id=?', videoId);
+  return !!v && (v.status === 'published' || (v.stage === 'publish' && ['scheduled', 'failed'].includes(v.status)));
+};
+
+/** Create (or re-queue) a pending post for a video on one channel. The video keeps its own status. */
+function queuePost(videoId: number, c: ChannelRow, when: string) {
+  const existing = get<{ id: number }>('SELECT id FROM posts WHERE video_id=? AND channel_id=?', videoId, c.id);
+  if (existing) run(`UPDATE posts SET status='pending', scheduled_at=?, error=NULL, external_id=NULL, url=NULL, published_at=NULL WHERE id=?`, when, existing.id);
+  else run(`INSERT INTO posts(video_id, channel_id, platform, status, scheduled_at) VALUES (?,?,?,'pending',?)`, videoId, c.id, c.platform, when);
+}
+
+/** Post an already-published video to the project channels it is missing from (or only the given ones). */
+export function crossPost(videoId: number, opts: { channelIds?: number[]; scheduledAt?: string } = {}) {
+  if (!isOut(videoId)) throw new Error('Only videos that are already published can be posted to more channels. Approve this one instead.');
+  let targets = missingChannels(videoId);
+  if (opts.channelIds) targets = targets.filter((c) => opts.channelIds!.includes(c.id));
+  if (!targets.length) throw new Error('This video is already on every channel of its project.');
+  // Default: now, or with the rest of the video's posts if those are still to come.
+  const planned = get<{ scheduled_at: string | null }>('SELECT scheduled_at FROM videos WHERE id=?', videoId)?.scheduled_at;
+  const at = opts.scheduledAt ? new Date(opts.scheduledAt) : null;
+  if (at && isNaN(+at)) throw new Error('Bad time');
+  const when = at ? at.toISOString() : planned && planned > now() ? planned : now();
+  for (const c of targets) queuePost(videoId, c, when);
+  changed('video', videoId);
+  void publishTick();
+  return { posts: targets.length };
+}
+
+/** For each project channel: how many of the project's published videos are not on it yet. */
+export function backfillSummary(projectId: number) {
+  const vids = all<{ id: number }>(`SELECT id FROM videos WHERE project_id=? AND status='published' ORDER BY COALESCE(scheduled_at, created_at)`, projectId);
+  const byChannel = new Map<number, { channel: ChannelRow; video_ids: number[] }>();
+  for (const v of vids) for (const c of missingChannels(v.id)) {
+    const e = byChannel.get(c.id) ?? { channel: c, video_ids: [] };
+    e.video_ids.push(v.id); byChannel.set(c.id, e);
+  }
+  return [...byChannel.values()].map((e) => ({ ...e.channel, missing: e.video_ids.length, video_ids: e.video_ids }));
+}
+
+/**
+ * Post a project's older published videos to a channel that was added later, oldest first.
+ * mode 'spread' gives each one its own posting slot (so a new channel isn't flooded); 'now' sends them all at once.
+ */
+export function backfillChannel(projectId: number, channelId: number, mode: 'spread' | 'now' = 'spread') {
+  const project = getProject(projectId);
+  if (!project) throw new Error('project not found');
+  if (!project.channel_ids.includes(channelId)) throw new Error('That channel is not linked to this project. Tick it under Publishing and save first.');
+  const entry = backfillSummary(projectId).find((e) => e.id === channelId);
+  if (!entry) throw new Error('Every published video of this project is already on that channel.');
+  let from = new Date();
+  for (const id of entry.video_ids) {
+    let when = now();
+    if (mode === 'spread') { when = nextSlot(project as Project, id, from); from = new Date(when); }
+    queuePost(id, entry, when);
+    changed('video', id);
+  }
+  void publishTick();
+  return { posts: entry.video_ids.length, last: mode === 'spread' ? from.toISOString() : now() };
 }
 
 function rollUp() {

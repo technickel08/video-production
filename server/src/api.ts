@@ -5,13 +5,13 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { all, get, run, now, getProject, getVideo, toProject, getSetting, setSetting, STAGES, type Stage } from './db.ts';
 import { bus, changed } from './events.ts';
-import { createVideo, approve, approveStep, releaseReviews, archive, unarchive, reject, retry, cancelVideo, nextSlot, busy } from './pipeline.ts';
-import { PUBLISHERS, statsTick, publishTick, publishNow, repairOrphans } from './publish.ts';
+import { createVideo, approve, approveStep, releaseReviews, archive, unarchive, reject, retry, cancelVideo, nextSlot, busy, isRunning } from './pipeline.ts';
+import { PUBLISHERS, statsTick, publishTick, publishNow, repairOrphans, crossPost, missingChannels, backfillSummary, backfillChannel } from './publish.ts';
 import { health, testClaude, installVideoTools, installState } from './health.ts';
 import { listStyles } from './styles.ts';
 import { VOICES, VOICE_IDS, voicePreview } from './voices.ts';
 import { performance } from './insights.ts';
-import { s3Configured, testS3, syncAll, restoreAll, backupDatabase, deleteVideoFiles, syncVideoSoon } from './storage.ts';
+import { s3Configured, testS3, syncAll, restoreAll, backupDatabase, deleteVideoFiles, syncVideoSoon, offloadedFiles } from './storage.ts';
 import { videoDir, PROJECTS_DIR, localPath } from './paths.ts';
 import { describeEvent } from './claude.ts';
 import { auth, currentUser } from './auth.ts';
@@ -62,7 +62,7 @@ api.get('/overview', (c) => {
 // ─── Projects ────────────────────────────────────────────────────────────────
 const PROJECT_FIELDS = ['name', 'niche', 'audience', 'language', 'format', 'duration_sec', 'aspect_ratio', 'styles', 'voice', 'music', 'captions',
   'notes', 'post_times', 'post_days', 'daily_cap', 'autopilot', 'auto_publish', 'active', 'visibility',
-  'voice_name', 'voice_speed', 'voice_style', 'music_mood', 'production_step', 'review_steps', 'adapt_mode', 'focus', 'extra_skills'] as const;
+  'voice_name', 'voice_speed', 'voice_style', 'music_mood', 'production_step', 'review_steps', 'adapt_mode', 'focus', 'extra_skills', 'voice_pool'] as const;
 
 function projectValues(body: any) {
   const out: Record<string, any> = {};
@@ -76,6 +76,11 @@ function projectValues(body: any) {
   if (out.visibility !== undefined && !['public', 'unlisted', 'private'].includes(out.visibility)) throw new Error('Visibility must be public, unlisted or private');
   if (out.voice_speed !== undefined && !(Number(out.voice_speed) === 0 || (Number(out.voice_speed) >= 0.7 && Number(out.voice_speed) <= 1.3))) throw new Error('Voice speed must be between 0.7 and 1.3');
   if (out.voice_name !== undefined && out.voice_name && !VOICE_IDS.has(out.voice_name)) throw new Error(`Unknown voice "${out.voice_name}"`);
+  if (out.voice_pool !== undefined) {
+    const pool = JSON.parse(out.voice_pool);
+    if (!Array.isArray(pool) || pool.some((id: unknown) => typeof id !== 'string' || !VOICE_IDS.has(id))) throw new Error('Unknown voice in the voice list');
+    out.voice_pool = JSON.stringify([...new Set(pool)]);
+  }
   if (out.duration_sec !== undefined && !(Number(out.duration_sec) >= 5 && Number(out.duration_sec) <= 1800)) throw new Error('Duration must be 5–1800 seconds');
   if (out.post_times) for (const t of JSON.parse(out.post_times)) if (!/^\d{1,2}:\d{2}$/.test(t)) throw new Error(`Bad posting time "${t}" (use HH:MM)`);
   return out;
@@ -84,7 +89,15 @@ function setChannels(projectId: number, ids?: number[]) {
   if (!Array.isArray(ids)) return;
   run('DELETE FROM project_channels WHERE project_id=?', projectId);
   for (const id of ids) run('INSERT OR IGNORE INTO project_channels(project_id, channel_id) VALUES (?,?)', projectId, id);
-  if (ids.length) releaseWaiting(projectId);
+  if (ids.length) { releaseWaiting(projectId); addToScheduled(projectId); }
+}
+/** Videos scheduled but not fully out yet also go to a newly linked channel, at their planned time. */
+function addToScheduled(projectId: number) {
+  for (const v of all<{ id: number }>(`SELECT id FROM videos WHERE project_id=? AND stage='publish' AND status='scheduled'
+      AND EXISTS (SELECT 1 FROM posts p WHERE p.video_id=videos.id)`, projectId)) {
+    if (!missingChannels(v.id).length) continue;
+    try { crossPost(v.id); } catch (e: any) { console.error(`[add channel ${v.id}]`, e.message); }
+  }
 }
 /** Approved videos that were waiting for a channel get scheduled as soon as one is linked. */
 function releaseWaiting(projectId: number) {
@@ -163,6 +176,8 @@ function listArtifacts(dir: string) {
     }
   };
   walk(dir, 0);
+  // Files moved to S3 to save space are still listed; opening one redirects to its S3 copy.
+  for (const o of offloadedFiles(dir)) out.push({ path: o.rel, stage: artifactStage(o.rel), kind: kindOf(o.rel) ?? 'video', size: o.size, mtime: new Date(0).toISOString() });
   const order = ['final.mp4', 'poster.jpg', 'research.md', 'script.md', 'metadata.json', 'check.json', 'review.json', 'grid.jpg'];
   return out.sort((a, b) => ((order.indexOf(a.path) + 1 || 99) - (order.indexOf(b.path) + 1 || 99)) || a.path.localeCompare(b.path));
 }
@@ -178,8 +193,9 @@ api.get('/videos/:id', (c) => {
     runs: all('SELECT * FROM stage_runs WHERE video_id=? ORDER BY id', v.id),
     artifacts: listArtifacts(dir),
     posts: all(`SELECT p.*, c.name channel_name FROM posts p JOIN channels c ON c.id=p.channel_id WHERE video_id=?`, v.id),
+    missing_channels: missingChannels(v.id),
     stats: all(`SELECT s.*, p.platform FROM stats s JOIN posts p ON p.id=s.post_id WHERE p.video_id=? ORDER BY date`, v.id),
-    running: busy() === v.id,
+    running: isRunning(v.id),
   });
 });
 api.get('/videos/:id/log/:runId', (c) => {
@@ -215,6 +231,15 @@ api.post('/videos/:id/approve', async (c) => {
 api.post('/videos/:id/archive', (c) => { archive(Number(c.req.param('id'))); return c.json({ ok: true }); });
 api.post('/videos/:id/unarchive', (c) => { unarchive(Number(c.req.param('id'))); return c.json({ ok: true }); });
 api.post('/videos/:id/continue', (c) => { approveStep(Number(c.req.param('id'))); return c.json({ ok: true }); });
+api.post('/videos/:id/cross-post', async (c) => {
+  const b = await c.req.json().catch(() => ({}));
+  return c.json(crossPost(Number(c.req.param('id')), { channelIds: Array.isArray(b.channelIds) ? b.channelIds.map(Number) : undefined, scheduledAt: b.scheduledAt }));
+});
+api.get('/projects/:id/backfill', (c) => c.json(backfillSummary(Number(c.req.param('id')))));
+api.post('/projects/:id/backfill', async (c) => {
+  const b = await c.req.json();
+  return c.json(backfillChannel(Number(c.req.param('id')), Number(b.channelId), b.mode === 'now' ? 'now' : 'spread'));
+});
 api.post('/videos/:id/publish-now', async (c) => { await publishNow(Number(c.req.param('id'))); return c.json({ ok: true }); });
 api.post('/videos/:id/reject', async (c) => { const b = await c.req.json().catch(() => ({})); reject(Number(c.req.param('id')), b.note ?? '', b.redoFrom); return c.json({ ok: true }); });
 api.post('/videos/:id/retry', async (c) => {
@@ -301,14 +326,15 @@ api.get('/oauth/:platform/callback', async (c) => {
     const ids = await PUBLISHERS[platform].handleCallback(c.req.query('code') || '');
     console.log(`[oauth ${platform}] connected ${ids.length} account(s)`);
     changed('channel');
-    return c.redirect(`/channels?connected=${ids.length}`);
+    const note = (PUBLISHERS[platform] as any).connectNote?.() as string | undefined;
+    return c.redirect(`/channels?connected=${ids.length}${note ? `&note=${encodeURIComponent(note)}` : ''}`);
   } catch (e: any) {
     return fail(e.message);
   }
 });
 
 // ─── Settings & health ───────────────────────────────────────────────────────
-const SETTING_KEYS = ['paused', 'mock_mode', 'notifications', 'claude_model', 'model_research', 'model_script', 'model_production', 'model_produce', 'model_check', 'model_analyst', 'model_scout', 'scout_enabled', 'scout_every_days', 'claude_path', 'produce_timeout_min', 'youtube_client_id', 'youtube_client_secret',
+const SETTING_KEYS = ['paused', 'mock_mode', 'notifications', 'claude_model', 'model_research', 'model_script', 'model_production', 'model_produce', 'model_check', 'model_analyst', 'model_scout', 'scout_enabled', 'scout_every_days', 'claude_path', 'produce_timeout_min', 'render_workers', 'render_gl', 'render_timeout_min', 'offload_published', 'youtube_client_id', 'youtube_client_secret',
   'youtube_category', 'meta_app_id', 'meta_app_secret', 'public_base_url',
   's3_bucket', 's3_region', 's3_endpoint', 's3_prefix', 's3_access_key_id', 's3_secret_access_key'];
 const SECRET_KEYS = ['youtube_client_secret', 'meta_app_secret', 's3_secret_access_key'];

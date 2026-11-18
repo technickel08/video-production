@@ -10,6 +10,7 @@ const COLUMNS: { stage: Stage; label: string }[] = [
   { stage: 'script', label: 'Script' },
   { stage: 'production', label: 'Production' },
   { stage: 'produce', label: 'Video' },
+  { stage: 'render', label: 'Render' },
   { stage: 'check', label: 'Check' },
   { stage: 'approval', label: 'Approval' },
   { stage: 'publish', label: 'Scheduled' },

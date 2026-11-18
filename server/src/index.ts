@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { missingFileLink, backupTick } from './storage.ts';
+import { missingFileLink, backupTick, offloadTick } from './storage.ts';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { Readable } from 'node:stream';
@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { api, serveArtifact } from './api.ts';
-import { recover, tick, autopilot, busy } from './pipeline.ts';
+import { recover, tick, renderTick, autopilot, busy } from './pipeline.ts';
 import { publishTick, statsTick } from './publish.ts';
 import { learningTick } from './learning.ts';
 import { scoutTick } from './skills.ts';
@@ -49,10 +49,13 @@ serve({ fetch: app.fetch, port: PORT, hostname: HOST }, () => console.log(`Video
 // Background loops
 const safe = (name: string, fn: () => unknown) => async () => { try { await fn(); } catch (e: any) { console.error(`[${name}]`, e?.message || e); } };
 setInterval(safe('pipeline', tick), 3000);
+setInterval(safe('render', renderTick), 3000);
 setInterval(safe('autopilot', autopilot), 60_000);
 setInterval(safe('publish', publishTick), 30_000);
 setInterval(safe('stats', () => statsTick()), 15 * 60_000);
 setInterval(safe('backup', backupTick), 10 * 60_000);
+setInterval(safe('offload', offloadTick), 10 * 60_000);
+setTimeout(safe('offload', offloadTick), 60_000);
 setInterval(safe('learning', learningTick), 10 * 60_000);
 setInterval(safe('scout', scoutTick), 30 * 60_000);
 setTimeout(safe('autopilot', autopilot), 5000);

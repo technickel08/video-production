@@ -45,6 +45,8 @@ export default function VideoPage() {
   const archived = v.status === 'archived';
   const canArchive = !archived && v.status !== 'published' && !v.posts.some((p) => ['scheduled', 'uploading', 'published'].includes(p.status));
   const nextStep = STEPS[STEPS.indexOf(v.stage) + 1] ?? 'produce';
+  // Published, but missing from channels linked to the project since (or a post there failed).
+  const canCrossPost = v.status === 'published' && v.missing_channels.length > 0;
 
   return (
     <>
@@ -57,6 +59,7 @@ export default function VideoPage() {
           <h1 className="text-2xl font-semibold tracking-tight">{v.title || v.topic || 'Finding a topic…'}</h1>
           <div className="mt-2 flex flex-wrap items-center gap-2"><StatusBadge status={v.status} />
             {v.meta?.style && <Badge tone="accent">{v.meta.style}</Badge>}
+            {v.meta?.voice && <Badge>Voice: {v.meta.voice}</Badge>}
             {['scheduled', 'ready_to_publish', 'published'].includes(v.status) && <Badge>{VISIBILITY.find((o) => o.id === v.visibility)?.label}</Badge>}
             {totalUsage > 0 && <span title={USAGE_HINT} className="cursor-help text-xs text-zinc-500">Usage ≈ {usageLabel(totalUsage)}</span>}
             {v.scheduled_at && <span className="text-xs text-zinc-500">Publishes {fmtDate(v.scheduled_at)}</span>}</div>
@@ -144,6 +147,14 @@ export default function VideoPage() {
           {v.posts.length > 0 && (
             <div className="card p-4">
               <h3 className="mb-2 font-semibold">Posts</h3>
+              {canCrossPost && (
+                <div className="mb-2 rounded-xl bg-zinc-50 p-3 text-sm dark:bg-zinc-800/60">
+                  <div className="mb-2">Not posted yet to {v.missing_channels.map((c) => c.name).join(', ')}.</div>
+                  <Button size="sm" variant="primary" icon={<Send className="size-4" />} loading={busy === 'cross'}
+                    onClick={() => run('cross', async () => { const r = await post<{ posts: number }>(`/videos/${v.id}/cross-post`); toast(`Posting to ${r.posts} more channel${r.posts === 1 ? '' : 's'}`); })}>
+                    Post to {v.missing_channels.length === 1 ? v.missing_channels[0].name : `${v.missing_channels.length} more channels`}</Button>
+                </div>
+              )}
               {v.posts.map((p) => (
                 <div key={p.id} className="flex items-start gap-3 border-t border-zinc-100 py-2.5 first:border-0 dark:border-zinc-800">
                   <PlatformIcon platform={p.platform} className="mt-0.5 size-5" />
@@ -184,13 +195,14 @@ const REDO_HINT: Record<string, string> = {
   script: 'Keep the topic, rewrite the script, then a new film',
   production: 'Keep the script, redo scenes, cast, costumes and colours',
   produce: 'Keep the script and production design, make the film again',
+  render: 'Draw the film again from its current code (only scenes that changed are redrawn), then check it',
   check: 'Run the quality check again on the current film',
   publish: 'Try the failed posts again',
 };
 
 function RedoModal({ open, onClose, v }: { open: boolean; onClose: () => void; v: VideoDetail }) {
   const prod = v.project.production_step || v.stage === 'production';
-  const all: Stage[] = v.stage === 'publish' ? ['publish', 'produce', 'production', 'script', 'research'] : ['research', 'script', 'production', 'produce', 'check'];
+  const all: Stage[] = v.stage === 'publish' ? ['publish', 'render', 'produce', 'production', 'script', 'research'] : ['research', 'script', 'production', 'produce', 'render', 'check'];
   const inReview = v.status === 'awaiting_review';
   // While reviewing a step you can send back that step or an earlier one.
   const options = all.filter((s) => (s !== 'production' || prod) && (!inReview || REVIEW_STAGES.indexOf(s) <= REVIEW_STAGES.indexOf(v.stage) && REVIEW_STAGES.includes(s)));
@@ -198,7 +210,7 @@ function RedoModal({ open, onClose, v }: { open: boolean; onClose: () => void; v
   const [feedback, setFeedback] = useState('');
   const { busy, run } = useAction();
   useEffect(() => { if (open) setFrom(options.includes(v.stage) ? v.stage : options[0]); }, [open]);
-  const wantsFeedback = from !== 'publish' && from !== 'check';
+  const wantsFeedback = from !== 'publish' && from !== 'check' && from !== 'render';
   return (
     <Modal open={open} onClose={onClose} title={inReview ? 'Request changes' : v.status === 'failed' ? 'Retry' : 'Redo'}
       footer={<><Button variant="ghost" onClick={onClose}>{v.status === 'rejected' ? 'Leave stopped' : 'Cancel'}</Button>
@@ -262,7 +274,7 @@ function StagePanel({ v, stage }: { v: VideoDetail; stage: Stage }) {
       <div className="card p-5 text-sm text-zinc-600 dark:text-zinc-300">
         {stage === 'approval' ? (
           v.status === 'awaiting_approval' ? <>Watch the video, check the title and caption, then <b>Approve</b> to schedule it — or <b>Request changes</b> with a note and the autopilot redoes it.</>
-            : v.stage === 'approval' || ['research', 'script', 'production', 'produce', 'check'].includes(v.stage) ? 'This step opens when the video passes its checks.' : 'Approved.'
+            : v.stage === 'approval' || ['research', 'script', 'production', 'produce', 'render', 'check'].includes(v.stage) ? 'This step opens when the video passes its checks.' : 'Approved.'
         ) : v.status === 'ready_to_publish' ? <>Approved, but this project has no connected channel. <Link to="/channels" className="text-accent-600 underline">Connect a channel</Link>, link it to the project, then press <b>Publish</b>.</>
           : v.posts.length ? 'See “Posts” for each platform’s status.' : 'Posts are created after approval.'}
       </div>

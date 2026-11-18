@@ -3,11 +3,12 @@ import { all, get, run, now, getProject, getVideo, getSetting, updateVideo, type
 import { RUNNERS, makeCtx } from './stages.ts';
 import { changed, notify } from './events.ts';
 import { cancelCurrent } from './claude.ts';
+import { cancelRender } from './render.ts';
 import { videoDir } from './paths.ts';
 import { recordUsage, backfillUsage } from './usage.ts';
 import { syncVideoSoon } from './storage.ts';
 
-const WORK_STAGES: Stage[] = ['research', 'script', 'production', 'produce', 'check'];
+const WORK_STAGES: Stage[] = ['research', 'script', 'production', 'produce', 'render', 'check'];
 /** Steps you can review before the next one starts. The film itself is reviewed at the final approval. */
 export const REVIEW_STAGES: Stage[] = ['research', 'script', 'production'];
 const STAGE_NAME: Record<string, string> = { research: 'Research', script: 'Script', production: 'Production' };
@@ -22,7 +23,15 @@ const MAX_PRODUCE_ATTEMPTS = 3;
 const MAX_ERROR_RETRIES = 2;
 
 let busyVideo: number | null = null;
-export const busy = () => busyVideo;
+/** Rendering runs in its own lane: it needs no Claude, so other videos keep moving while a film is drawn. */
+let renderingVideo: number | null = null;
+export const busy = () => busyVideo ?? renderingVideo;
+export const isRunning = (videoId: number) => busyVideo === videoId || renderingVideo === videoId;
+/** Stop whatever is running for this video, in either lane. */
+function stopVideo(videoId: number) {
+  if (busyVideo === videoId) cancelCurrent();
+  if (renderingVideo === videoId) cancelRender();
+}
 
 /**
  * Background Claude jobs (analyst, skill scout) share the one worker with video steps, so two Claude runs
@@ -53,11 +62,11 @@ export function recover() {
   try { backfillUsage(); } catch (e: any) { console.error('usage backfill failed:', e.message); }
 }
 
-function nextJob(): Video | undefined {
+function nextJob(render = false): Video | undefined {
   if (getSetting('paused', false)) return;
   return get<Video>(`SELECT v.* FROM videos v JOIN projects p ON p.id=v.project_id
-    WHERE (v.status='queued' OR v.status='waiting_usage') AND (v.retry_at IS NULL OR v.retry_at<=?)
-    ORDER BY CASE v.status WHEN 'waiting_usage' THEN 0 ELSE 1 END, v.created_at LIMIT 1`, now());
+    WHERE (v.status='queued' OR v.status='waiting_usage') AND (v.retry_at IS NULL OR v.retry_at<=?) AND (v.stage='render')=?
+    ORDER BY CASE v.status WHEN 'waiting_usage' THEN 0 ELSE 1 END, v.created_at LIMIT 1`, now(), render ? 1 : 0);
 }
 
 /** If the subscription limit was hit, every queued job waits until the earliest reset. */
@@ -73,6 +82,15 @@ export async function tick() {
   const project = getProject(v.project_id)!;
   busyVideo = v.id;
   try { await runStage(v, project); } finally { busyVideo = null; }
+}
+
+/** The render lane: one film at a time (it uses every CPU core), whatever Claude is doing. */
+export async function renderTick() {
+  if (renderingVideo !== null) return;
+  const v = nextJob(true);
+  if (!v) return;
+  renderingVideo = v.id;
+  try { await runStage(v, getProject(v.project_id)!); } finally { renderingVideo = null; }
 }
 
 async function runStage(v: Video, project: Project) {
@@ -200,7 +218,7 @@ export function archive(videoId: number) {
   if (v.status === 'published') throw new Error('This video is already published');
   const uploaded = get<{ n: number }>(`SELECT COUNT(*) n FROM posts WHERE video_id=? AND status IN ('scheduled','uploading','published')`, videoId)!.n;
   if (uploaded) throw new Error('This video is already uploaded to a platform, so it cannot be archived. Remove or unschedule it on the platform instead.');
-  if (busyVideo === videoId) cancelCurrent();
+  stopVideo(videoId);
   run(`DELETE FROM posts WHERE video_id=?`, videoId);
   updateVideo(videoId, { status: 'archived', archived_from: v.status, scheduled_at: null, error: null, retry_at: null });
   changed('video', videoId);
@@ -222,7 +240,7 @@ export function unarchive(videoId: number) {
 export function reject(videoId: number, note: string, redoFrom: Stage = 'produce') {
   const v = getVideo(videoId);
   if (!v) throw new Error('video not found');
-  if (busyVideo === videoId) cancelCurrent();
+  stopVideo(videoId);
   if (note.trim() && WORK_STAGES.includes(redoFrom)) {
     updateVideo(videoId, { stage: redoFrom, status: 'queued', note: `- ${note.trim()}`, error: null, produce_attempts: 0 });
   } else {
@@ -234,7 +252,7 @@ export function reject(videoId: number, note: string, redoFrom: Stage = 'produce
 export function retry(videoId: number, stage?: Stage, feedback = '') {
   const v = getVideo(videoId);
   if (!v) throw new Error('video not found');
-  if (busyVideo === videoId) cancelCurrent();
+  stopVideo(videoId);
   const s = stage ?? v.stage;
   if (s === 'publish' || s === 'approval') {
     run(`UPDATE posts SET status='pending', error=NULL WHERE video_id=? AND status='failed'`, videoId);
@@ -251,14 +269,16 @@ export function retry(videoId: number, stage?: Stage, feedback = '') {
 }
 
 export function cancelVideo(videoId: number) {
-  if (busyVideo === videoId) cancelCurrent();
+  stopVideo(videoId);
 }
 
 // ─── Scheduling helpers ──────────────────────────────────────────────────────
 /** Next free posting slot for a project, at least 20 minutes from now. */
 export function nextSlot(p: Project, excludeVideo?: number, from = new Date()): string {
-  const taken = new Set(all<{ scheduled_at: string }>(`SELECT scheduled_at FROM videos WHERE project_id=? AND scheduled_at IS NOT NULL AND id<>? AND status IN ('scheduled','ready_to_publish','published')`,
-    p.id, excludeVideo ?? -1).map((r) => new Date(r.scheduled_at).getTime()));
+  // Slots used by videos, and by posts still to go out (e.g. older videos being posted to a newly added channel).
+  const taken = new Set(all<{ scheduled_at: string }>(`SELECT scheduled_at FROM videos WHERE project_id=? AND scheduled_at IS NOT NULL AND id<>? AND status IN ('scheduled','ready_to_publish','published')
+    UNION SELECT p.scheduled_at FROM posts p JOIN videos v ON v.id=p.video_id WHERE v.project_id=? AND v.id<>? AND p.status IN ('pending','scheduled')`,
+    p.id, excludeVideo ?? -1, p.id, excludeVideo ?? -1).map((r) => new Date(r.scheduled_at).getTime()));
   const times = (p.post_times.length ? p.post_times : ['18:00']).slice().sort();
   const days = p.post_days.length ? p.post_days : [0, 1, 2, 3, 4, 5, 6];
   const earliest = from.getTime() + 20 * 60_000;

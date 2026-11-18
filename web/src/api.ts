@@ -22,7 +22,7 @@ export const VISIBILITY: { id: Visibility; label: string; hint: string }[] = [
   { id: 'private', label: 'Private', hint: 'Only you, in YouTube Studio (YouTube only)' },
 ];
 
-export type Stage = 'research' | 'script' | 'production' | 'produce' | 'check' | 'approval' | 'publish' | 'done';
+export type Stage = 'research' | 'script' | 'production' | 'produce' | 'render' | 'check' | 'approval' | 'publish' | 'done';
 export type Status = 'queued' | 'running' | 'waiting_usage' | 'failed' | 'awaiting_review' | 'awaiting_approval' | 'scheduled' | 'ready_to_publish' | 'published' | 'rejected' | 'archived';
 
 export interface Project {
@@ -30,7 +30,7 @@ export interface Project {
   aspect_ratio: string; styles: string[]; voice: boolean; music: boolean; captions: boolean; notes: string;
   post_times: string[]; post_days: number[]; daily_cap: number; autopilot: boolean; auto_publish: boolean; active: boolean;
   channel_ids: number[]; counts?: Record<string, number>; next_slot?: string; created_at: string; visibility: Visibility;
-  voice_name: string; voice_speed: number; voice_style: string; music_mood: string; production_step: boolean; review_steps: boolean;
+  voice_name: string; voice_pool: string[]; voice_speed: number; voice_style: string; music_mood: string; production_step: boolean; review_steps: boolean;
   adapt_mode: 'ask' | 'auto'; focus: string; analyzed_at: string | null; next_style: string | null; extra_skills: string[];
   adapt_stats?: { approved: number; dismissed: number }; pending_proposals?: number;
 }
@@ -44,10 +44,11 @@ export interface Run { id: number; stage: Stage; status: string; started_at: str
 export interface Artifact { path: string; stage: Stage; kind: 'video' | 'image' | 'audio' | 'markdown' | 'json' | 'text'; size: number; mtime: string; }
 export interface Post { id: number; platform: string; status: string; scheduled_at: string; url: string | null; error: string | null; channel_name: string; }
 export interface VideoDetail extends Video {
-  project: Project; meta: { title?: string; description?: string; hashtags?: string[]; style?: string } | null;
+  project: Project; meta: { title?: string; description?: string; hashtags?: string[]; style?: string; voice?: string } | null;
   hook: { hook_score: number; title_score: number; hook_line?: string; pass: boolean; issues?: string[]; better_hooks?: string[]; better_titles?: string[] } | null;
-  runs: Run[]; artifacts: Artifact[]; posts: Post[]; stats: { date: string; views: number; likes: number; comments: number; platform: string }[]; running: boolean;
+  runs: Run[]; artifacts: Artifact[]; posts: Post[]; missing_channels: { id: number; platform: string; name: string }[]; stats: { date: string; views: number; likes: number; comments: number; platform: string }[]; running: boolean;
 }
+export interface BackfillEntry { id: number; platform: string; name: string; missing: number; video_ids: number[]; }
 export interface Channel { id: number; platform: 'youtube' | 'instagram'; name: string; status: string; projects: number[]; created_at: string; }
 export interface Voice { id: string; name: string; gender: 'Female' | 'Male'; accent: string; lang: string; hint?: string; }
 export interface Insight { id: number; title: string; hook: string; style: string; views: number; likes: number; comments: number; hook_score: number | null; }
@@ -69,7 +70,7 @@ export interface SkillRow { id: number; slug: string; name: string; kind: string
 export interface Style { slug: string; name: string; category: string; }
 
 export const STAGE_LABEL: Record<Stage, string> = {
-  research: 'Research', script: 'Script', production: 'Production', produce: 'Video', check: 'Check', approval: 'Approval', publish: 'Publish', done: 'Done',
+  research: 'Research', script: 'Script', production: 'Production', produce: 'Video', render: 'Render', check: 'Check', approval: 'Approval', publish: 'Publish', done: 'Done',
 };
 export const STATUS_LABEL: Record<Status, string> = {
   queued: 'Queued', running: 'Working', waiting_usage: 'Waiting for Claude', failed: 'Failed', awaiting_review: 'Needs review', awaiting_approval: 'Needs approval',
@@ -78,7 +79,7 @@ export const STATUS_LABEL: Record<Status, string> = {
 
 /** The steps a video goes through; Production is left out when the project has it off. */
 export const stepsFor = (production: unknown): Stage[] =>
-  (['research', 'script', 'production', 'produce', 'check', 'approval', 'publish'] as Stage[]).filter((s) => s !== 'production' || production !== false && production !== 0);
+  (['research', 'script', 'production', 'produce', 'render', 'check', 'approval', 'publish'] as Stage[]).filter((s) => s !== 'production' || production !== false && production !== 0);
 export const REVIEW_STAGES: Stage[] = ['research', 'script', 'production'];
 
 export const fileUrl = (videoId: number, path: string, bust?: string) => `/files/${videoId}/${path.split('/').map(encodeURIComponent).join('/')}${bust ? `?v=${encodeURIComponent(bust)}` : ''}`;

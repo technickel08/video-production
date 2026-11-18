@@ -240,6 +240,53 @@ test('private and unlisted uploads: exact YouTube privacy, no early upload, Inst
   assert.throws(() => m.pipeline.approve(v3, undefined, 'secret'), /visibility/);
 });
 
+test('published videos can be posted to a channel added to the project later', async () => {
+  const yt = m.db.get(`SELECT id FROM channels WHERE platform='youtube'`).id;
+  const ig = m.db.get(`SELECT id FROM channels WHERE platform='instagram'`).id;
+  const pid = Number(m.db.run(`INSERT INTO projects(name, niche, created_at) VALUES ('X','x',?)`, new Date().toISOString()).lastInsertRowid);
+  m.db.run('INSERT INTO project_channels VALUES (?,?)', pid, yt);
+  const settle = async () => { await new Promise((r) => setTimeout(r, 300)); await m.publish.publishTick(); };
+
+  const vids: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const v = await makeFinishedVideo(pid);
+    m.pipeline.approve(v, new Date(Date.now() - 1000).toISOString());
+    await m.publish.publishTick();
+    assert.equal(m.db.getVideo(v).status, 'published');
+    vids.push(v);
+  }
+  const unfinished = await makeFinishedVideo(pid);
+
+  // Instagram is linked afterwards: all three published videos are missing from it
+  m.db.run('INSERT INTO project_channels VALUES (?,?)', pid, ig);
+  assert.deepEqual(m.publish.missingChannels(vids[0]).map((c: any) => c.platform), ['instagram']);
+  assert.deepEqual(m.publish.backfillSummary(pid).map((e: any) => [e.platform, e.missing]), [['instagram', 3]]);
+  assert.throws(() => m.publish.crossPost(unfinished), /already published/);
+
+  // One video, right away: posted to Instagram, YouTube post untouched, video stays published
+  const igBefore = seen.igContainers.length;
+  m.publish.crossPost(vids[0]);
+  await settle();
+  assert.equal(seen.igContainers.length, igBefore + 1);
+  assert.deepEqual(m.db.all('SELECT platform, status FROM posts WHERE video_id=? ORDER BY platform', vids[0]).map((p: any) => [p.platform, p.status]),
+    [['instagram', 'published'], ['youtube', 'published']]);
+  assert.equal(m.db.getVideo(vids[0]).status, 'published');
+  assert.throws(() => m.publish.crossPost(vids[0]), /every channel/);
+
+  // The rest, spread over posting slots: each gets its own future slot, nothing posted early
+  const r = m.publish.backfillChannel(pid, ig, 'spread');
+  assert.equal(r.posts, 2);
+  const slots = vids.slice(1).map((v) => m.db.get(`SELECT status, scheduled_at FROM posts WHERE video_id=? AND platform='instagram'`, v));
+  assert.ok(slots.every((p: any) => p.status === 'pending' && p.scheduled_at > new Date().toISOString()));
+  assert.notEqual(slots[0].scheduled_at, slots[1].scheduled_at);
+  await settle();
+  assert.equal(seen.igContainers.length, igBefore + 1, 'nothing posted before its slot');
+  assert.deepEqual(m.publish.backfillSummary(pid), [], 'nothing left to backfill once queued');
+  // A new video's slot does not collide with the queued older posts
+  const next = m.pipeline.nextSlot(m.db.getProject(pid));
+  assert.ok(!slots.some((p: any) => p.scheduled_at === next));
+});
+
 test('redo after stop carries feedback to the chosen step; voice choices reach the brief', async () => {
   const pid = Number(m.db.run(`INSERT INTO projects(name, niche, created_at) VALUES ('R','x',?)`, new Date().toISOString()).lastInsertRowid);
   const v = m.pipeline.createVideo(pid).id as number;
@@ -259,10 +306,36 @@ test('redo after stop carries feedback to the chosen step; voice choices reach t
   assert.equal(voiceBrief({ voice: false, voice_name: 'bm_george', voice_speed: 0, voice_style: '' }), 'none — no narration');
 });
 
+test('voice shortlist: the script step picks one of the project voices and later steps keep it', async () => {
+  const { voiceBrief } = await import('../src/voices.ts');
+  const pool = ['bm_george', 'af_heart', 'am_onyx'];
+  const p = { voice: true, voice_name: '', voice_speed: 0, voice_style: '', voice_pool: pool };
+  const open = voiceBrief(p);
+  for (const id of pool) assert.match(open, new RegExp(id));
+  assert.match(open, /"voice" in metadata\.json/);
+  assert.match(voiceBrief(p, 'af_heart'), /use exactly this voice/);
+  assert.doesNotMatch(voiceBrief(p, 'af_heart'), /bm_george/);
+  assert.doesNotMatch(voiceBrief(p, 'bf_emma'), /use exactly/, 'a pick outside the shortlist is ignored');
+  assert.match(voiceBrief({ ...p, voice_name: 'bf_emma' }), /bf_emma.*use exactly/, 'a single fixed voice wins over the list');
+
+  m.db.setSetting('mock_mode', true);
+  m.db.run(`UPDATE videos SET status='rejected' WHERE status IN ('queued','waiting_usage')`);
+  try {
+    const pid = Number(m.db.run(`INSERT INTO projects(name, niche, duration_sec, voice_pool, created_at) VALUES ('VP','x',2,?,?)`, JSON.stringify(pool), new Date().toISOString()).lastInsertRowid);
+    const v = m.pipeline.createVideo(pid).id as number;
+    await m.pipeline.tick(); m.pipeline.approveStep(v);      // research
+    await m.pipeline.tick();                                 // script
+    assert.equal(m.db.getVideo(v).stage, 'script');
+    const meta = JSON.parse(fs.readFileSync(path.join(m.paths.videoDir(pid, v), 'metadata.json'), 'utf8'));
+    assert.ok(pool.includes(meta.voice), `picked ${meta.voice}`);
+    assert.equal(meta.made_with.voice_name, meta.voice);
+  } finally { m.db.setSetting('mock_mode', false); }
+});
+
 test('step reviews pause after research, script and production; Production is optional', async () => {
   m.db.setSetting('mock_mode', true);
   m.db.run(`UPDATE videos SET status='rejected' WHERE status IN ('queued','waiting_usage')`);   // leftovers from earlier tests
-  const tickUntilIdle = async () => { await m.pipeline.tick(); };
+  const tickUntilIdle = async () => { await m.pipeline.tick(); await m.pipeline.renderTick(); };   // both lanes: Claude steps, then rendering
   const pid = Number(m.db.run(`INSERT INTO projects(name, niche, duration_sec, created_at) VALUES ('S','x',2,?)`, new Date().toISOString()).lastInsertRowid);
   const v = m.pipeline.createVideo(pid).id as number;
   const at = () => { const x = m.db.getVideo(v); return `${x.stage}/${x.status}`; };
@@ -282,7 +355,10 @@ test('step reviews pause after research, script and production; Production is op
   // Switching reviews off releases the waiting video, and it then runs straight to the final approval.
   m.db.run('UPDATE projects SET review_steps=0 WHERE id=?', pid);
   m.pipeline.releaseReviews(pid); assert.equal(at(), 'produce/queued');
-  await tickUntilIdle(); await tickUntilIdle(); assert.equal(at(), 'approval/awaiting_approval');
+  await m.pipeline.tick(); assert.equal(at(), 'render/queued');                     // the film is built, then drawn in its own lane
+  await m.pipeline.renderTick(); assert.equal(at(), 'check/queued');
+  assert.ok(fs.existsSync(path.join(m.paths.videoDir(pid, v), 'final.mp4')));
+  await tickUntilIdle(); assert.equal(at(), 'approval/awaiting_approval');
 
   // Production off: script goes straight to the film.
   m.db.run('UPDATE projects SET production_step=0 WHERE id=?', pid);
@@ -394,6 +470,24 @@ test('S3 storage: upload deliverables once, links, restore, delete and database 
 
     assert.match(await st.backupDatabase(), /^backups\/app-\d{4}-\d\d-\d\d\.db$/);
     assert.ok(objects.get('va/backups/app-latest.db')!.subarray(0, 15).toString() === 'SQLite format 3');
+
+    // Published: the film folder is zipped to S3 (renders left out) and the big files leave this disk; both come back on demand.
+    fs.mkdirSync(path.join(dir, 'film', 'out'), { recursive: true }); fs.writeFileSync(path.join(dir, 'film', 'out', 'video.mp4'), Buffer.alloc(5000));
+    const finalBytes = fs.readFileSync(path.join(dir, 'final.mp4'));
+    m.db.run(`UPDATE videos SET stage='done', status='published' WHERE id=?`, v);
+    await st.offloadTick();
+    assert.ok(!fs.existsSync(path.join(dir, 'film')) && !fs.existsSync(path.join(dir, 'final.mp4')));
+    assert.ok(fs.existsSync(path.join(dir, 'metadata.json')));                // small files stay
+    assert.ok(objects.has(`${base}film.tar.gz`));
+    assert.deepEqual(st.offloadedFiles(dir).map((f) => f.rel), ['final.mp4']);
+    assert.equal(st.offloadedFiles(dir)[0].size, finalBytes.length);
+    assert.match((await st.missingFileLink(v, 'final.mp4'))!, /final\.mp4\?/);
+    assert.deepEqual(await st.restoreAll(), { files: 0 });                    // moved on purpose: not downloaded again
+    assert.equal(await st.ensureLocalFile(v, 'final.mp4'), true);
+    assert.ok(fs.readFileSync(path.join(dir, 'final.mp4')).equals(finalBytes));
+    assert.equal(await st.ensureFilmFolder(v), true);
+    assert.equal(fs.readFileSync(path.join(dir, 'film', 'scratch.txt'), 'utf8'), 'work');
+    assert.ok(!fs.existsSync(path.join(dir, 'film', 'out')));                 // renders were not archived
 
     await st.deleteVideoFiles(pid, v);
     assert.equal([...objects.keys()].filter((k) => k.startsWith(base)).length, 0);

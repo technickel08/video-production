@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams, Link } from 'react-router-dom';
 import { ArrowLeft, Plus, X, Trash2, Sparkles, Search, Play, Loader2 } from 'lucide-react';
 import { useData } from '../live';
-import { api, post, put, del, VISIBILITY, type Project, type Channel, type Style, type Video, type Voice, type Insight } from '../api';
+import { api, post, put, del, fmtDate, VISIBILITY, type BackfillEntry, type Project, type Channel, type Style, type Video, type Voice, type Insight } from '../api';
 import { Button, Section, Toggle, useAction, toast, PlatformIcon } from '../ui';
 import { VideoRow } from '../components';
 
@@ -17,7 +17,7 @@ const EMPTY: Partial<Project> = {
   name: '', niche: '', audience: '', language: 'English', format: 'Short', duration_sec: 45, aspect_ratio: '9:16', styles: [],
   voice: true, music: true, captions: true, notes: '', post_times: ['18:00'], post_days: [0, 1, 2, 3, 4, 5, 6], daily_cap: 1,
   autopilot: false, auto_publish: false, active: true, channel_ids: [], visibility: 'public',
-  voice_name: '', voice_speed: 0, voice_style: '', music_mood: '', production_step: true, review_steps: true,
+  voice_name: '', voice_pool: [], voice_speed: 0, voice_style: '', music_mood: '', production_step: true, review_steps: true,
   adapt_mode: 'ask', focus: '', extra_skills: [], next_style: null, analyzed_at: null,
 };
 
@@ -177,6 +177,8 @@ export default function ProjectEdit() {
               <input type="number" min={1} max={10} className="input" value={p.daily_cap} onChange={(e) => set('daily_cap', Math.max(1, Number(e.target.value)))} /></div>
           </Section>
 
+          {!isNew && <OlderVideosCard projectId={Number(id)} />}
+
           <Section title="Automation">
             <Toggle checked={!!p.autopilot} onChange={(v) => set('autopilot', v)} label="Autopilot" hint="Start new videos by itself, up to the daily maximum" />
             <div className="mb-3 rounded-xl border border-zinc-200 p-3 dark:border-zinc-700">
@@ -263,41 +265,70 @@ function ExtraSkills({ p, set }: { p: Partial<Project>; set: <K extends keyof Pr
 
 function VoiceSettings({ p, set }: { p: Partial<Project>; set: <K extends keyof Project>(k: K, v: Project[K]) => void }) {
   const { data: voices } = useData<Voice[]>('/voices');
-  const [playing, setPlaying] = useState<'loading' | 'playing' | null>(null);
+  const [playing, setPlaying] = useState<{ id: string; state: 'loading' | 'playing' } | null>(null);
+  const [showAll, setShowAll] = useState(false);
   const audio = useMemo(() => new Audio(), []);
   useEffect(() => () => audio.pause(), [audio]);
+  // One voice = always that voice; several = Claude picks one of them per video; none = Claude casts freely.
+  const selected = p.voice_name ? [p.voice_name] : (p.voice_pool ?? []);
+  const setSelected = (ids: string[]) => { set('voice_name', ids.length === 1 ? ids[0] : ''); set('voice_pool', ids.length > 1 ? ids : []); };
+  const toggle = (id: string) => setSelected(selected.includes(id) ? selected.filter((x) => x !== id) : [...selected, id]);
+  const lang = (p.language ?? '').toLowerCase().split(' ')[0];
+  const matches = (v: Voice) => !!lang && v.accent.toLowerCase().includes(lang);
   const groups = useMemo(() => {
     const m = new Map<string, Voice[]>();
-    for (const v of voices ?? []) m.set(v.accent, [...(m.get(v.accent) ?? []), v]);
+    // Voices for the project language first; others behind "Show all languages" unless already ticked.
+    const list = (voices ?? []).filter((v) => showAll || !lang || matches(v) || selected.includes(v.id) || !(voices ?? []).some(matches));
+    for (const v of list) m.set(v.accent, [...(m.get(v.accent) ?? []), v]);
     return [...m];
-  }, [voices]);
-  async function preview() {
-    if (!p.voice_name) return;
-    setPlaying('loading');
+  }, [voices, showAll, lang, selected.join()]);
+  async function preview(id: string) {
+    if (playing?.id === id && playing.state === 'playing') { audio.pause(); setPlaying(null); return; }
+    audio.pause();
+    setPlaying({ id, state: 'loading' });
     try {
-      const r = await fetch(`/api/voices/${p.voice_name}/preview?speed=${p.voice_speed || 0}`);
+      const r = await fetch(`/api/voices/${id}/preview?speed=${p.voice_speed || 0}`);
       if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Preview failed');
       audio.src = URL.createObjectURL(await r.blob());
       audio.onended = () => setPlaying(null);
-      await audio.play(); setPlaying('playing');
+      await audio.play(); setPlaying({ id, state: 'playing' });
     } catch (e: any) { toast(e.message, 'error'); setPlaying(null); }
   }
+  const off = selected.map((id) => voices?.find((v) => v.id === id)).filter((v) => v && lang && !matches(v)) as Voice[];
   return (
     <div className="mb-2 ml-1 space-y-3 border-l-2 border-zinc-100 pl-4 dark:border-zinc-800">
-      <div><label className="label">Narrator voice</label>
-        <div className="flex gap-2">
-          <select className="input" value={p.voice_name ?? ''} onChange={(e) => { audio.pause(); setPlaying(null); set('voice_name', e.target.value); }}>
-            <option value="">Let Claude choose for each video</option>
-            {groups.map(([accent, list]) => <optgroup key={accent} label={accent}>
-              {list.map((v) => <option key={v.id} value={v.id}>{v.name} · {v.gender}{v.hint ? ` · ${v.hint}` : ''}</option>)}
-            </optgroup>)}
-          </select>
-          <Button disabled={!p.voice_name || playing === 'loading'} onClick={() => playing === 'playing' ? (audio.pause(), setPlaying(null)) : preview()}
-            icon={playing === 'loading' ? <Loader2 className="size-4 animate-spin" /> : playing === 'playing' ? <X className="size-4" /> : <Play className="size-4" />}>
-            {playing === 'playing' ? 'Stop' : 'Listen'}</Button>
+      <div>
+        <div className="flex items-baseline justify-between gap-2"><label className="label">Narrator voices</label>
+          {selected.length > 0 && <button type="button" className="text-xs text-zinc-500 underline" onClick={() => setSelected([])}>Clear</button>}</div>
+        <p className="mb-2 text-xs text-zinc-500">
+          {selected.length === 0 ? 'None ticked: Claude casts any voice that fits each video.'
+            : selected.length === 1 ? 'One voice: every video uses it.'
+            : `${selected.length} voices: for each video Claude picks the one that fits its topic and tone best.`}</p>
+        <div className="max-h-72 space-y-2 overflow-y-auto rounded-xl border border-zinc-200 p-2 dark:border-zinc-700">
+          {groups.map(([accent, list]) => (
+            <div key={accent}>
+              <div className="px-1 pb-1 text-[11px] font-medium uppercase tracking-wide text-zinc-400">{accent}</div>
+              {list.map((v) => {
+                const on = selected.includes(v.id); const pl = playing?.id === v.id ? playing.state : null;
+                return (
+                  <div key={v.id} className={`flex items-center gap-2 rounded-lg px-2 py-1 text-sm ${on ? 'bg-accent-50 dark:bg-accent-500/10' : ''}`}>
+                    <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+                      <input type="checkbox" checked={on} onChange={() => toggle(v.id)} className="accent-[var(--color-accent-600)]" />
+                      <span className="truncate">{v.name} <span className="text-xs text-zinc-500">· {v.gender}{v.hint ? ` · ${v.hint}` : ''}</span></span>
+                    </label>
+                    <button type="button" title={pl === 'playing' ? 'Stop' : 'Listen'} disabled={pl === 'loading'} onClick={() => preview(v.id)}
+                      className="rounded-md p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-white">
+                      {pl === 'loading' ? <Loader2 className="size-3.5 animate-spin" /> : pl === 'playing' ? <X className="size-3.5" /> : <Play className="size-3.5" />}</button>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
         </div>
-        {p.voice_name && p.language && !voices?.find((v) => v.id === p.voice_name)?.accent.toLowerCase().includes(p.language.toLowerCase().split(' ')[0]) &&
-          <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">This voice speaks {voices?.find((v) => v.id === p.voice_name)?.accent}, but the project language is {p.language}.</p>}</div>
+        {!!lang && (voices ?? []).some(matches) && (
+          <button type="button" className="mt-1 text-xs text-zinc-500 underline" onClick={() => setShowAll((x) => !x)}>{showAll ? `Only ${p.language} voices` : 'Show all languages'}</button>)}
+        {off.length > 0 && <p className="mt-1 text-xs text-amber-700 dark:text-amber-300">{off.map((v) => v.name).join(', ')} {off.length === 1 ? 'speaks' : 'speak'} {[...new Set(off.map((v) => v.accent))].join(' / ')}, but the project language is {p.language}.</p>}
+      </div>
       <div><label className="label">Speaking speed</label>
         <div className="flex flex-wrap gap-1.5">
           {SPEEDS.map((s) => <button key={s.v} type="button" onClick={() => set('voice_speed', s.v)}
@@ -322,5 +353,33 @@ export function VisibilityPicker({ value, onChange }: { value: Project['visibili
       </div>
       <p className="mt-1.5 text-xs text-zinc-500">{VISIBILITY.find((o) => o.id === value)?.hint}{value !== 'public' && '. Instagram only posts public Reels, so it is skipped.'}</p>
     </div>
+  );
+}
+
+/** Channels linked after videos were already published: offer to post those older videos there too. */
+function OlderVideosCard({ projectId }: { projectId: number }) {
+  const { data } = useData<BackfillEntry[]>(`/projects/${projectId}/backfill`);
+  const { busy, run } = useAction();
+  if (!data?.length) return null;
+  const go = (c: BackfillEntry, mode: 'spread' | 'now') => run(`${c.id}-${mode}`, async () => {
+    if (mode === 'now' && !confirm(`Post all ${c.missing} videos to ${c.name} right now? Posting many at once can look like spam to the platform.`)) return;
+    const r = await post<{ posts: number; last: string }>(`/projects/${projectId}/backfill`, { channelId: c.id, mode });
+    toast(mode === 'now' ? `Posting ${r.posts} videos to ${c.name}` : `${r.posts} videos scheduled for ${c.name}, one per posting slot, until ${fmtDate(r.last)}`);
+  });
+  return (
+    <Section title="Older videos" description="Some published videos aren't on every channel yet, usually because the channel was added later.">
+      <div className="space-y-3">
+        {data.map((c) => (
+          <div key={c.id} className="rounded-xl border border-zinc-200 p-3 dark:border-zinc-700">
+            <div className="mb-2 flex items-center gap-2 text-sm"><PlatformIcon platform={c.platform} /><span className="truncate font-medium">{c.name}</span>
+              <span className="ml-auto shrink-0 text-xs text-zinc-500">{c.missing} video{c.missing === 1 ? '' : 's'} missing</span></div>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="primary" loading={busy === `${c.id}-spread`} onClick={() => go(c, 'spread')}>Schedule over posting slots</Button>
+              <Button size="sm" loading={busy === `${c.id}-now`} onClick={() => go(c, 'now')}>Post all now</Button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </Section>
   );
 }

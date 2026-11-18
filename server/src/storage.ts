@@ -1,5 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { AwsClient } from 'aws4fetch';
 import { all, db, getSetting, getVideo } from './db.ts';
 import { DATA_DIR, videoDir } from './paths.ts';
@@ -117,14 +119,30 @@ async function deleteKey(key: string) {
 const KEEP = /^(final\.mp4|poster\.jpg|captions\.srt|research\.md|topics\.json|script\.md|metadata\.json|hook\.json|production\.(md|json)|check\.json|review\.json|grid\.jpg|hook\.jpg)$/;
 const videoKey = (projectId: number, videoId: number, rel = '') => `projects/p${projectId}/v${videoId}/${rel}`;
 
+/**
+ * <video dir>/.s3.json: what S3 holds for the video, file name → "size:mtime" of the uploaded version.
+ * OFFLOADED lists the files moved to S3 and deleted here (only S3 has them); FILM_ARCHIVE is the zipped film folder.
+ */
+const OFFLOADED = '__offloaded';
+const FILM_ARCHIVE = 'film.tar.gz';
+type Manifest = Record<string, any>;
+const manifestPath = (dir: string) => path.join(dir, '.s3.json');
+export function readManifest(dir: string): Manifest { try { return JSON.parse(fs.readFileSync(manifestPath(dir), 'utf8')); } catch { return {}; } }
+const writeManifest = (dir: string, m: Manifest) => fs.writeFileSync(manifestPath(dir), JSON.stringify(m));
+/** Files that live only in S3 now, with their sizes (for the dashboard's file list). */
+export function offloadedFiles(dir: string): { rel: string; size: number }[] {
+  const m = readManifest(dir);
+  return ((m[OFFLOADED]?.files ?? []) as string[]).filter((f) => !fs.existsSync(path.join(dir, f))).map((f) => ({ rel: f, size: Number(String(m[f] ?? '0').split(':')[0]) }));
+}
+
 /** Upload a video's new or changed deliverables. Returns how many files were sent. */
 export async function syncVideo(videoId: number): Promise<number> {
   if (!s3Configured()) return 0;
   const v = getVideo(videoId); if (!v) return 0;
   const dir = videoDir(v.project_id, v.id);
   if (!fs.existsSync(dir)) return 0;
-  const manifestFile = path.join(dir, '.s3.json');
-  let manifest: Record<string, string> = {}; try { manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8')); } catch {}
+  const manifestFile = manifestPath(dir);
+  let manifest: Manifest = readManifest(dir);
   let sent = 0;
   for (const f of fs.readdirSync(dir)) {
     if (!KEEP.test(f)) continue;
@@ -177,10 +195,113 @@ export async function restoreAll(): Promise<{ files: number }> {
     for (const o of await listKeys(videoKey(v.project_id, v.id))) {
       const rel = o.key.slice(videoKey(v.project_id, v.id).length);
       if (!KEEP.test(rel) || fs.existsSync(path.join(dir, rel))) continue;
+      if ((readManifest(dir)[OFFLOADED]?.files ?? []).includes(rel)) continue;   // moved to S3 on purpose to save space
       await getToFile(o.key, path.join(dir, rel)); files++;
     }
   }
   return { files };
+}
+
+// ─── Freeing local space for published videos ────────────────────────────────
+const pexec = promisify(execFile);
+/** Big files that are safe to drop here once a video is published and S3 has them. Small files stay for the dashboard and the analyst. */
+const OFFLOAD = ['final.mp4'];
+
+/**
+ * Move a published video off this disk: zip its film folder (source, voice, music; not renders, which can be redrawn) to S3,
+ * check that S3 has every deliverable at the right size, then delete the film folder and the big deliverables here.
+ * Returns the bytes freed. Nothing is deleted unless its S3 copy is confirmed.
+ */
+export async function offloadVideo(videoId: number): Promise<number> {
+  const v = getVideo(videoId); if (!v) return 0;
+  const dir = videoDir(v.project_id, v.id);
+  if (!fs.existsSync(dir)) return 0;
+  await syncVideo(videoId);
+  const prefix = videoKey(v.project_id, v.id);
+  const remoteSize = async () => new Map((await listKeys(prefix)).map((o) => [o.key.slice(prefix.length), o.size]));
+  let remote = await remoteSize();
+  const m = readManifest(dir);
+  let freed = 0;
+
+  const filmDir = path.join(dir, 'film');
+  if (fs.existsSync(filmDir)) {
+    const tmp = path.join(DATA_DIR, 'tmp', `film-v${v.id}-${Date.now()}.tar.gz`);
+    fs.mkdirSync(path.dirname(tmp), { recursive: true });
+    try {
+      await pexec('tar', ['-czf', tmp, '--exclude=./out', '--exclude=./node_modules', '--exclude=./stills', '--exclude=*.part.mp4', '-C', filmDir, '.'], { maxBuffer: 10 * 1024 * 1024 });
+      const size = fs.statSync(tmp).size;
+      await putFile(prefix + FILM_ARCHIVE, tmp);
+      remote = await remoteSize();
+      if (remote.get(FILM_ARCHIVE) !== size) throw new Error(`S3 has ${remote.get(FILM_ARCHIVE) ?? 'no'} bytes of ${FILM_ARCHIVE}, expected ${size}`);
+      m[FILM_ARCHIVE] = `${size}:${Date.now()}`;
+      writeManifest(dir, m);
+    } finally { fs.rmSync(tmp, { force: true }); }
+    freed += Number((await pexec('du', ['-sb', filmDir])).stdout.split('\t')[0]) || 0;
+    fs.rmSync(filmDir, { recursive: true, force: true });
+  }
+
+  const moved: string[] = m[OFFLOADED]?.files ?? [];
+  for (const f of OFFLOAD) {
+    const file = path.join(dir, f);
+    if (!fs.existsSync(file)) continue;
+    const size = fs.statSync(file).size;
+    if (remote.get(f) !== size) throw new Error(`S3 copy of ${f} is ${remote.get(f) ?? 'missing'} bytes, local is ${size}: kept the local file`);
+    m[f] = `${size}:${Math.round(fs.statSync(file).mtimeMs)}`;
+    if (!moved.includes(f)) moved.push(f);
+    m[OFFLOADED] = { at: new Date().toISOString(), files: moved };
+    writeManifest(dir, m);
+    fs.rmSync(file);
+    freed += size;
+  }
+  m[OFFLOADED] = { at: new Date().toISOString(), files: moved };
+  writeManifest(dir, m);
+  return freed;
+}
+
+/** Bring back a file that was moved to S3 (for example to check or redo a published video). True when it is here afterwards. */
+export async function ensureLocalFile(videoId: number, rel: string): Promise<boolean> {
+  const v = getVideo(videoId); if (!v) return false;
+  const dir = videoDir(v.project_id, v.id), file = path.join(dir, rel);
+  if (fs.existsSync(file)) return true;
+  if (!s3Configured() || !(readManifest(dir)[OFFLOADED]?.files ?? []).includes(rel)) return false;
+  await getToFile(videoKey(v.project_id, v.id, rel), file);
+  return true;
+}
+
+/** Bring back a video's film folder from its S3 archive, if it was moved there. True when the folder is here afterwards. */
+export async function ensureFilmFolder(videoId: number): Promise<boolean> {
+  const v = getVideo(videoId); if (!v) return false;
+  const dir = videoDir(v.project_id, v.id), filmDir = path.join(dir, 'film');
+  if (fs.existsSync(filmDir)) return true;
+  if (!s3Configured() || !readManifest(dir)[FILM_ARCHIVE]) return false;
+  const tmp = path.join(DATA_DIR, 'tmp', `film-v${v.id}-${Date.now()}.tar.gz`);
+  try {
+    await getToFile(videoKey(v.project_id, v.id, FILM_ARCHIVE), tmp);
+    fs.mkdirSync(filmDir, { recursive: true });
+    await pexec('tar', ['-xzf', tmp, '-C', filmDir]);
+  } finally { fs.rmSync(tmp, { force: true }); }
+  return true;
+}
+
+let offloading = false;
+/** Called on a timer: free the local space of every published video not moved yet (this also covers older videos). */
+export async function offloadTick() {
+  if (offloading || !s3Configured() || getSetting<boolean>('offload_published', true) === false) return;
+  offloading = true;
+  try {
+    // Not while a post of the video is still waiting to upload (e.g. to a channel added later).
+    for (const { id } of all<{ id: number }>(`SELECT id FROM videos v WHERE status='published'
+        AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.video_id=v.id AND p.status IN ('pending','uploading')) ORDER BY id`)) {
+      const v = getVideo(id)!;
+      const dir = videoDir(v.project_id, v.id);
+      const pending = fs.existsSync(path.join(dir, 'film')) || OFFLOAD.some((f) => fs.existsSync(path.join(dir, f)));
+      if (!pending) continue;
+      try {
+        const freed = await offloadVideo(id);
+        console.log(`[s3] video ${id}: moved to S3, freed ${(freed / 1048576).toFixed(0)} MB`);
+      } catch (e: any) { console.error(`[s3] video ${id}: not moved — ${e.message}`); }
+    }
+  } finally { offloading = false; }
 }
 
 // ─── Database backup ─────────────────────────────────────────────────────────
