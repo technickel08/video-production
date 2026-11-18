@@ -1,0 +1,12 @@
+"How To Be French" — a spec advertisement for 1664 Blanc, made entirely in code.
+
+Picture      Drawn in code (Canvas 2D) with the Lemo-Opuscar "Mid-century Cartoon" style engine (engine/toon.js, engine/chars.js; library licence in the Lemo-Opuscar repository).
+             The can is a cartoon drawn from the user's reference photo (reference-can.jpg). "1664", "Kronenbourg" and the can design are trademarks of their owner;
+             this film is an unofficial spec ad, and rights to show the brand must be cleared before any public or commercial use.
+Fonts        Oleo Script, Alfa Slab One, Jost — Google Fonts, SIL Open Font License 1.1 (fonts/OFL-*.txt).
+Voice        Kokoro-82M TTS (kokoro-onnx), Apache-2.0 — voice bm_george.
+Music        Original score, generated in code (music/score.py).
+Drums        "MuldjordKit" by Lars Muldjord (drumgizmo.org), FreePats version, CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+Samples      (CC0) FreePats project (freepats.zenvoid.org), Karoryfer Samples / sfzinstruments, VS Chamber Orchestra: Community Edition (Versilian Studios),
+             Versilian Community Sample Library (Versilian Studios).
+Sound FX     Synthesised procedurally (mix.py, core/audio/sfx.py).

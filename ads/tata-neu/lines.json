@@ -1,0 +1,88 @@
+[
+ {
+  "id": "a1",
+  "text": "Welcome to Neu or Never! The show where paying is a sport!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+10%",
+  "say": "Welcome to New or Never! The show where paying is a sport!",
+  "asr": "Welcome to New or Never! The show where paying is a sport!"
+ },
+ {
+  "id": "a2",
+  "text": "Our contestants: Speedy Neha... and Slow Suresh!",
+  "say": "Our contestants: Speedy Neha... and Slooow Suresh!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+8%",
+  "asr": "Our contestants: Speedy Neha... and Slow Suresh!"
+ },
+ {
+  "id": "a3",
+  "text": "Round one: the chai dash!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+10%"
+ },
+ {
+  "id": "a4",
+  "text": "Neha pays with Tata Neu UPI. One of the fastest UPI apps around!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+10%",
+  "say": "Neha pays with Tata New U.P.I. One of the fastest U.P.I. apps around!",
+  "asr": "Neha pays with Tata New UPI. One of the fastest UPI apps around!"
+ },
+ {
+  "id": "a5",
+  "text": "And Suresh is... still processing.",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+0%"
+ },
+ {
+  "id": "a6",
+  "text": "Round two: the coin shower!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "-6%",
+  "say": "Round two! The coin shower!",
+  "asr": "Round two: the coin shower!"
+ },
+ {
+  "id": "a7",
+  "text": "Every payment earns NeuCoins. And one NeuCoin is one rupee!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+4%",
+  "say": "Every payment earns New Coins. And one New Coin is one rupee!",
+  "asr": "Every payment earns New Coins. And one New Coin is one rupee!"
+ },
+ {
+  "id": "a8",
+  "text": "Round three: the spending spree!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+4%",
+  "say": "Round three: the spending spree!"
+ },
+ {
+  "id": "a9",
+  "text": "Spend them on groceries, gadgets, fashion, flights and hotels, across Tata brands!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+12%"
+ },
+ {
+  "id": "a10",
+  "text": "And Suresh? Finally switched!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+8%"
+ },
+ {
+  "id": "a11",
+  "text": "Tata Neu. Pay fast. Earn NeuCoins. It's Neu or never!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "+0%",
+  "say": "Tata New! Pay fast. Earn New Coins! It's New or never!",
+  "asr": "Data new. Pay fast. Earn new cons. It's new or never.",
+  "pitch": "+0Hz"
+ },
+ {
+  "id": "a12",
+  "text": "Want an ad like this? Just write to us!",
+  "voice": "en-IN-PrabhatNeural",
+  "rate": "-4%"
+ }
+]

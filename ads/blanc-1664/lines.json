@@ -1,0 +1,12 @@
+[
+ {"id":"l1","text":"This is Kevin. Kevin is not French.","voice":"bm_george","speed":0.92,"lang":"en-gb"},
+ {"id":"l2","text":"Let's fix that. In three easy steps.","voice":"bm_george","speed":0.92,"lang":"en-gb"},
+ {"id":"l3","text":"Step one. The shrug. Use it for everything.","voice":"bm_george","speed":0.92,"lang":"en-gb"},
+ {"id":"l4","text":"Step two. A hint of citrus.","voice":"bm_george","speed":0.92,"lang":"en-gb"},
+ {"id":"l5","text":"No, Kevin. No.","voice":"bm_george","speed":0.88,"lang":"en-gb"},
+ {"id":"l6","text":"It's already in the beer.","voice":"bm_george","speed":0.92,"lang":"en-gb"},
+ {"id":"l7","text":"Step three. Pour slowly. Sip. Say nothing.","voice":"bm_george","speed":0.9,"lang":"en-gb"},
+ {"id":"l8","text":"Congratulations, Kevin. You are now French. Approximately.","voice":"bm_george","speed":0.92,"lang":"en-gb"},
+ {"id":"l9","text":"Sixteen sixty-four Blanc. French wheat beer, with a hint of citrus.","voice":"bm_george","speed":0.92,"lang":"en-gb","asr":"1664 Blanc. French wheat beer, with a hint of citrus."},
+ {"id":"l10","text":"Want a funny little ad like this one? Write to us.","voice":"bm_george","speed":0.94,"lang":"en-gb"}
+]

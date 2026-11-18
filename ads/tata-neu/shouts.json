@@ -1,0 +1,10 @@
+[
+ {"id":"s_neu1","text":"Neu!","voice":"en-IN-PrabhatNeural","rate":"+0%"},
+ {"id":"s_neu2","text":"Neu!","voice":"en-IN-NeerjaNeural","rate":"+0%"},
+ {"id":"s_neu3","text":"Neu!","voice":"en-US-GuyNeural","rate":"+0%"},
+ {"id":"s_neu4","text":"Neu!","voice":"en-US-JennyNeural","rate":"+0%"},
+ {"id":"s_chai","text":"Chai!","voice":"en-IN-PrabhatNeural","rate":"+0%","pitch":"-6Hz"},
+ {"id":"s_paid","text":"Paid!","voice":"en-IN-NeerjaNeural","rate":"+5%"},
+ {"id":"s_load","text":"Is it... loading?","voice":"en-IN-PrabhatNeural","rate":"-15%","pitch":"-10Hz"},
+ {"id":"s_yay","text":"Yay!","voice":"en-IN-PrabhatNeural","rate":"+0%","pitch":"-10Hz"}
+]

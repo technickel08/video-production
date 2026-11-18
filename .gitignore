@@ -1,6 +1,49 @@
+# Dependencies
 node_modules/
+.venv/
+__pycache__/
+
+# App data: database, video folders, logs, keys
 data/
-web/dist/
 .env
+.env.*
+*.key
+*.pem
 *.log
+
+# Build output
+web/dist/
+dist/
+build/
+*.tsbuildinfo
+
+# Rendered and intermediate media (films, audio, stills, archives)
+out/
+stills/
+tmp/
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.part.*
+*.tar.gz
+*.zip
+ads/**/*.jpg
+ads/**/*.png
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# OS / editor
 .DS_Store
+Thumbs.db
+.idea/
+.vscode/

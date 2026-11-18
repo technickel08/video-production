@@ -1,0 +1,9 @@
+"Neu or Never!" — a spec advertisement for Tata Neu, made entirely in code.
+
+Picture      Drawn in code (Canvas 2D) following the Lemo-Opuscar "Rhythm Game Show" style.
+Logo         Tata Neu logo (assets/tata-neu-logo.png), taken from tataneu.com. "Tata", "Tata Neu", "NeuCoins" and the logo are trademarks of
+             their owners (Tata Digital / Tata Sons). This is an unofficial spec ad: rights must be cleared before any public or commercial use.
+Font         Fredoka — Google Fonts, SIL Open Font License 1.1 (fonts/OFL-fredoka.txt).
+Voice        Microsoft Edge neural TTS via edge-tts (en-IN-PrabhatNeural, en-IN-NeerjaNeural, en-US-GuyNeural, en-US-JennyNeural).
+             Online service; check Microsoft's terms for commercial use of synthesized speech.
+Music & SFX  Original, synthesized in code (music/music.py, music/synth_lib.py from the Lemo-Opuscar game-show demo).
