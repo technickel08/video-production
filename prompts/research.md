@@ -9,6 +9,8 @@ You are the research step of an automated short-video pipeline. Nobody will answ
 - Notes from the owner: {{notes}}
 {{focus}}
 
+{{custom_topic}}
+{{series_plan}}
 {{revision}}
 {{performance}}
 ## Topics already covered (do not repeat or closely overlap)

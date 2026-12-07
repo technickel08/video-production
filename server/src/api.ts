@@ -5,10 +5,12 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { all, get, run, now, getProject, getVideo, toProject, getSetting, setSetting, STAGES, type Stage } from './db.ts';
 import { bus, changed } from './events.ts';
-import { createVideo, approve, approveStep, releaseReviews, archive, unarchive, reject, retry, cancelVideo, nextSlot, busy, isRunning } from './pipeline.ts';
+import { stopSeries, resumeSeries } from './pipeline.ts';
+import { createVideo, approve, approveStep, releaseReviews, archive, unarchive, reject, retry, cancelVideo, nextSlot, busy, isRunning, reslotPending } from './pipeline.ts';
+import { validTimeZone, ownerTimeZone } from './tz.ts';
 import { PUBLISHERS, statsTick, publishTick, publishNow, repairOrphans, crossPost, missingChannels, backfillSummary, backfillChannel } from './publish.ts';
 import { health, testClaude, installVideoTools, installState } from './health.ts';
-import { listStyles } from './styles.ts';
+import { listStyles, imagesAvailable } from './styles.ts';
 import { VOICES, VOICE_IDS, voicePreview } from './voices.ts';
 import { performance } from './insights.ts';
 import { s3Configured, testS3, syncAll, restoreAll, backupDatabase, deleteVideoFiles, syncVideoSoon, offloadedFiles } from './storage.ts';
@@ -20,6 +22,7 @@ import { buildDataset, readPlaybook, listProposals, applyProposal, dismissPropos
 import { listSkills, installSkill, removeSkill, dismissSkill, trySkill, skillStyles, latestScoutReport, requestScout, scoutTick, installedSkills } from './skills.ts';
 import { recentJobs } from './jobs.ts';
 import { sideBusy } from './pipeline.ts';
+import { getSeries, readPlan, episodes, seriesDir, checkOrder, MAX_PARTS, waitingFor, startNow } from './series.ts';
 
 export const api = new Hono();
 
@@ -62,7 +65,7 @@ api.get('/overview', (c) => {
 // ─── Projects ────────────────────────────────────────────────────────────────
 const PROJECT_FIELDS = ['name', 'niche', 'audience', 'language', 'format', 'duration_sec', 'aspect_ratio', 'styles', 'voice', 'music', 'captions',
   'notes', 'post_times', 'post_days', 'daily_cap', 'autopilot', 'auto_publish', 'active', 'visibility',
-  'voice_name', 'voice_speed', 'voice_style', 'music_mood', 'production_step', 'review_steps', 'adapt_mode', 'focus', 'extra_skills', 'voice_pool'] as const;
+  'voice_name', 'voice_speed', 'voice_style', 'music_mood', 'production_step', 'review_steps', 'adapt_mode', 'focus', 'extra_skills', 'voice_pool', 'series_parts', 'content_type'] as const;
 
 function projectValues(body: any) {
   const out: Record<string, any> = {};
@@ -72,6 +75,12 @@ function projectValues(body: any) {
     out[k] = Array.isArray(v) ? JSON.stringify(v) : typeof v === 'boolean' ? (v ? 1 : 0) : v;
   }
   if (out.name !== undefined && !String(out.name).trim()) throw new Error('Project name is required');
+  if (out.content_type !== undefined && !['factual', 'fiction'].includes(out.content_type)) throw new Error('content type must be factual or fiction');
+  if (out.series_parts !== undefined) {
+    const n = Math.round(Number(out.series_parts));
+    if (!(n === 1 || (n >= 2 && n <= MAX_PARTS))) throw new Error(`A series has 2 to ${MAX_PARTS} parts`);
+    out.series_parts = n;
+  }
   if (out.adapt_mode !== undefined && !['ask', 'auto'].includes(out.adapt_mode)) throw new Error('Adaptation must be ask or auto');
   if (out.visibility !== undefined && !['public', 'unlisted', 'private'].includes(out.visibility)) throw new Error('Visibility must be public, unlisted or private');
   if (out.voice_speed !== undefined && !(Number(out.voice_speed) === 0 || (Number(out.voice_speed) >= 0.7 && Number(out.voice_speed) <= 1.3))) throw new Error('Voice speed must be between 0.7 and 1.3');
@@ -141,19 +150,24 @@ api.delete('/projects/:id', (c) => {
   changed('project', id);
   return c.json({ ok: true });
 });
-api.post('/projects/:id/run', (c) => c.json(createVideo(Number(c.req.param('id')))));
+api.post('/projects/:id/run', async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { topic?: unknown; experiment?: unknown };
+  // A mini-series project starts a whole series; any other project one video.
+  return c.json(createVideo(Number(c.req.param('id')), { topic: typeof body.topic === 'string' ? body.topic : undefined, experiment: body.experiment === true }));
+});
 
 // ─── Videos ──────────────────────────────────────────────────────────────────
 api.get('/videos', (c) => {
   const pid = c.req.query('project');
-  const rows = all(`SELECT v.*, p.name project_name, p.aspect_ratio, p.production_step FROM videos v JOIN projects p ON p.id=v.project_id
+  const rows = all(`SELECT v.*, p.name project_name, p.aspect_ratio, p.production_step, s.title series_title, s.parts series_parts
+    FROM videos v JOIN projects p ON p.id=v.project_id LEFT JOIN series s ON s.id=v.series_id
     ${pid ? 'WHERE v.project_id=?' : ''} ORDER BY v.created_at DESC LIMIT 300`, ...(pid ? [Number(pid)] : []));
-  return c.json(rows.map((v: any) => ({ ...v, has_poster: fs.existsSync(path.join(videoDir(v.project_id, v.id), 'poster.jpg')) })));
+  return c.json(rows.map((v: any) => ({ ...v, waiting_for: waitingFor(v), has_poster: fs.existsSync(path.join(videoDir(v.project_id, v.id), 'poster.jpg')) })));
 });
 
 function artifactStage(rel: string): Stage {
   if (/^(research\.md|topics\.json)$/.test(rel)) return 'research';
-  if (/^(script\.md|metadata\.json|hook\.json)$/.test(rel)) return 'script';
+  if (/^(script\.md|metadata\.json|hook\.json|story\.json)$/.test(rel)) return 'script';
   if (/^production\.(md|json)$/.test(rel)) return 'production';
   if (/^(check\.json|review\.json|grid\.jpg|hook\.jpg)$/.test(rel)) return 'check';
   return 'produce';
@@ -182,6 +196,19 @@ function listArtifacts(dir: string) {
   return out.sort((a, b) => ((order.indexOf(a.path) + 1 || 99) - (order.indexOf(b.path) + 1 || 99)) || a.path.localeCompare(b.path));
 }
 
+function seriesInfo(id: number | null) {
+  const s = id ? getSeries(id) : undefined;
+  if (!s) return null;
+  const plan = readPlan(s);
+  const made = new Map(episodes(s.id).map((e) => [e.episode, e]));
+  return {
+    id: s.id, title: s.title || plan?.title || s.topic || `Series #${s.id}`, parts: s.parts, pitch: plan?.pitch ?? null,
+    episodes: Array.from({ length: s.parts }, (_, i) => {
+      const e = made.get(i + 1);
+      return { episode: i + 1, planned_title: plan?.episodes[i]?.title ?? null, id: e?.id ?? null, title: e?.title ?? null, stage: e?.stage ?? null, status: e?.status ?? null, scheduled_at: e?.scheduled_at ?? null, waiting_for: e ? waitingFor(e) : null };
+    }),
+  };
+}
 api.get('/videos/:id', (c) => {
   const v = getVideo(Number(c.req.param('id')));
   if (!v) return c.json({ error: 'not found' }, 404);
@@ -196,6 +223,8 @@ api.get('/videos/:id', (c) => {
     missing_channels: missingChannels(v.id),
     stats: all(`SELECT s.*, p.platform FROM stats s JOIN posts p ON p.id=s.post_id WHERE p.video_id=? ORDER BY date`, v.id),
     running: isRunning(v.id),
+    series: seriesInfo(v.series_id),
+    waiting_for: waitingFor(v),
   });
 });
 api.get('/videos/:id/log/:runId', (c) => {
@@ -230,6 +259,7 @@ api.post('/videos/:id/approve', async (c) => {
 });
 api.post('/videos/:id/archive', (c) => { archive(Number(c.req.param('id'))); return c.json({ ok: true }); });
 api.post('/videos/:id/unarchive', (c) => { unarchive(Number(c.req.param('id'))); return c.json({ ok: true }); });
+api.post('/videos/:id/start-now', (c) => { startNow(Number(c.req.param('id'))); return c.json({ ok: true }); });
 api.post('/videos/:id/continue', (c) => { approveStep(Number(c.req.param('id'))); return c.json({ ok: true }); });
 api.post('/videos/:id/cross-post', async (c) => {
   const b = await c.req.json().catch(() => ({}));
@@ -247,14 +277,26 @@ api.post('/videos/:id/retry', async (c) => {
   if (b.stage && !STAGES.includes(b.stage)) throw new Error('bad stage');
   retry(Number(c.req.param('id')), b.stage, typeof b.feedback === 'string' ? b.feedback : ''); return c.json({ ok: true });
 });
-api.delete('/videos/:id', (c) => {
-  const v = getVideo(Number(c.req.param('id'))); if (!v) return c.json({ ok: true });
+function deleteVideo(id: number) {
+  const v = getVideo(id); if (!v) return;
   cancelVideo(v.id);
   run('DELETE FROM videos WHERE id=?', v.id);
   fs.rmSync(videoDir(v.project_id, v.id), { recursive: true, force: true });
   deleteVideoFiles(v.project_id, v.id).catch((e) => console.error(`[s3] delete video ${v.id}: ${e.message}`));
   changed('video', v.id);
-  return c.json({ ok: true });
+}
+api.delete('/videos/:id', (c) => { deleteVideo(Number(c.req.param('id'))); return c.json({ ok: true }); });
+
+// ─── Series ──────────────────────────────────────────────────────────────────
+api.post('/series/:id/stop', (c) => c.json(stopSeries(Number(c.req.param('id')))));
+api.post('/series/:id/resume', (c) => c.json(resumeSeries(Number(c.req.param('id')))));
+/** Delete every part and the plan. Posts already on YouTube/Instagram stay there. */
+api.delete('/series/:id', (c) => {
+  const s = getSeries(Number(c.req.param('id'))); if (!s) return c.json({ ok: true });
+  for (const v of episodes(s.id)) deleteVideo(v.id);
+  run('DELETE FROM series WHERE id=?', s.id);
+  fs.rmSync(seriesDir(s), { recursive: true, force: true });
+  return c.json({ ok: true, project_id: s.project_id });
 });
 
 // ─── Calendar & posts ────────────────────────────────────────────────────────
@@ -272,6 +314,7 @@ api.post('/videos/:id/reschedule', async (c) => {
   const id = Number(c.req.param('id')); const { scheduledAt } = await c.req.json();
   const when = new Date(scheduledAt);
   if (isNaN(+when) || when.getTime() < Date.now()) throw new Error('Pick a time in the future');
+  const vid = getVideo(id); if (vid) checkOrder(vid, when.toISOString());
   const posts = all<{ status: string; platform: string }>('SELECT status, platform FROM posts WHERE video_id=?', id);
   if (posts.some((p) => ['scheduled', 'uploading', 'published'].includes(p.status))) throw new Error('Already uploaded to a platform; change the time there');
   run('UPDATE posts SET scheduled_at=? WHERE video_id=? AND status IN (\'pending\',\'failed\')', when.toISOString(), id);
@@ -334,7 +377,7 @@ api.get('/oauth/:platform/callback', async (c) => {
 });
 
 // ─── Settings & health ───────────────────────────────────────────────────────
-const SETTING_KEYS = ['paused', 'mock_mode', 'notifications', 'claude_model', 'model_research', 'model_script', 'model_production', 'model_produce', 'model_check', 'model_analyst', 'model_scout', 'scout_enabled', 'scout_every_days', 'claude_path', 'produce_timeout_min', 'render_workers', 'render_gl', 'render_timeout_min', 'offload_published', 'youtube_client_id', 'youtube_client_secret',
+const SETTING_KEYS = ['paused', 'mock_mode', 'notifications', 'timezone', 'claude_model', 'model_research', 'model_script', 'model_production', 'model_produce', 'model_check', 'model_analyst', 'model_scout', 'scout_enabled', 'scout_every_days', 'claude_path', 'produce_timeout_min', 'render_workers', 'render_gl', 'render_timeout_min', 'offload_published', 'youtube_client_id', 'youtube_client_secret',
   'youtube_category', 'meta_app_id', 'meta_app_secret', 'public_base_url',
   's3_bucket', 's3_region', 's3_endpoint', 's3_prefix', 's3_access_key_id', 's3_secret_access_key'];
 const SECRET_KEYS = ['youtube_client_secret', 'meta_app_secret', 's3_secret_access_key'];
@@ -346,6 +389,7 @@ api.put('/settings', async (c) => {
   const body = await c.req.json();
   // Members may pause and resume; everything else in Settings is the admin's.
   if (currentUser(c).role !== 'admin' && Object.keys(body).some((k) => k !== 'paused')) return c.json({ error: 'Only the admin can change settings' }, 403);
+  if (body.timezone && !validTimeZone(body.timezone)) return c.json({ error: `Unknown timezone: ${body.timezone}` }, 400);
   for (const [k, v] of Object.entries(body)) {
     if (!SETTING_KEYS.includes(k)) continue;
     if (SECRET_KEYS.includes(k) && v === '••••••••') continue;
@@ -355,10 +399,17 @@ api.put('/settings', async (c) => {
   changed('settings');
   return c.json({ ok: true });
 });
+api.get('/timezone', (c) => c.json({ timezone: ownerTimeZone(), saved: getSetting<string | null>('timezone', null), server: Intl.DateTimeFormat().resolvedOptions().timeZone }));
+api.post('/settings/reslot', (c) => {
+  if (currentUser(c).role !== 'admin') return c.json({ error: 'Only the admin can change settings' }, 403);
+  const res = reslotPending();
+  changed('settings');
+  return c.json(res);
+});
 api.get('/health', async (c) => c.json({ checks: await health(), install: installState() }));
 api.post('/health/claude-test', async (c) => c.json(await testClaude()));
 api.post('/health/install-tools', (c) => c.json(installVideoTools()));
-api.get('/styles', (c) => c.json([...listStyles(), ...skillStyles()]));
+api.get('/styles', (c) => { const img = imagesAvailable(); return c.json([...listStyles().map((s) => ({ ...s, unavailable: !!s.needs_images && !img })), ...skillStyles()]); });
 
 // ─── What's new ──────────────────────────────────────────────────────────────
 api.get('/notifications', (c) => c.json(listNotes().map((n) => {

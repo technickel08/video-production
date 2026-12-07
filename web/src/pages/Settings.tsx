@@ -83,6 +83,8 @@ export default function Settings() {
           </div>
         </Section>
 
+        <TimezoneSection s={s} onSave={save} />
+
         <div id="connections" className="space-y-4">
           <KeySection title="YouTube connection" fields={[['youtube_client_id', 'OAuth client ID'], ['youtube_client_secret', 'OAuth client secret']]} s={s} onSave={save}
             steps={[
@@ -112,6 +114,34 @@ export default function Settings() {
         </div>
       </div>
     </>
+  );
+}
+
+function TimezoneSection({ s, onSave }: { s: Record<string, any>; onSave: (p: Record<string, any>, msg?: string) => Promise<unknown> | void }) {
+  const browser = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const [server, setServer] = useState<string>('UTC');
+  useEffect(() => { api<{ server: string }>('/timezone').then((r) => setServer(r.server)).catch(() => {}); }, []);
+  const zones: string[] = (Intl as any).supportedValuesOf?.('timeZone') ?? [browser];
+  const current: string = s.timezone || server;
+  const { busy, run } = useAction();
+  const reslot = () => run('reslot', async () => {
+    const r = await post<{ moved: number; skipped: number }>('/settings/reslot');
+    toast(`Moved ${r.moved} queued video(s) to the new posting times${r.skipped ? `; ${r.skipped} already uploaded to a platform stay as they are` : ''}`);
+  });
+  return (
+    <Section title="Timezone" description="Posting times and days in every project are read in this timezone.">
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="min-w-64"><label className="label">Timezone</label>
+          <select className="input" value={current} onChange={(e) => onSave({ timezone: e.target.value }, `Timezone set to ${e.target.value}`)}>
+            {!zones.includes(current) && <option value={current}>{current}</option>}
+            {zones.map((z) => <option key={z} value={z}>{z}</option>)}
+          </select></div>
+        {current !== browser && <Button size="sm" onClick={() => onSave({ timezone: browser }, `Timezone set to ${browser}`)}>Use this browser’s ({browser})</Button>}
+        <Button size="sm" loading={busy === 'reslot'} onClick={reslot}>Move queued videos to new times</Button>
+      </div>
+      {!s.timezone && <p className="mt-2 text-xs text-amber-600">Not set: using the server’s timezone ({server}).</p>}
+      <p className="mt-1 text-xs text-zinc-500">After changing the timezone, “Move queued videos” puts videos that are scheduled but not yet uploaded onto the new posting times. Videos already uploaded to YouTube or Instagram keep their time there.</p>
+    </Section>
   );
 }
 

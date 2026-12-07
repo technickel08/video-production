@@ -4,7 +4,7 @@ import { ArrowLeft, Plus, X, Trash2, Sparkles, Search, Play, Loader2 } from 'luc
 import { useData } from '../live';
 import { api, post, put, del, fmtDate, VISIBILITY, type BackfillEntry, type Project, type Channel, type Style, type Video, type Voice, type Insight } from '../api';
 import { Button, Section, Toggle, useAction, toast, PlatformIcon } from '../ui';
-import { VideoRow } from '../components';
+import { VideoRow, MakeVideoModal } from '../components';
 
 const FORMATS = [
   { id: 'Short', label: 'Short / Reel', aspect: '9:16', duration: 45, hint: 'Vertical · YouTube Shorts & Instagram Reels' },
@@ -18,7 +18,7 @@ const EMPTY: Partial<Project> = {
   voice: true, music: true, captions: true, notes: '', post_times: ['18:00'], post_days: [0, 1, 2, 3, 4, 5, 6], daily_cap: 1,
   autopilot: false, auto_publish: false, active: true, channel_ids: [], visibility: 'public',
   voice_name: '', voice_pool: [], voice_speed: 0, voice_style: '', music_mood: '', production_step: true, review_steps: true,
-  adapt_mode: 'ask', focus: '', extra_skills: [], next_style: null, analyzed_at: null,
+  adapt_mode: 'ask', focus: '', extra_skills: [], next_style: null, analyzed_at: null, series_parts: 1, content_type: 'factual',
 };
 
 export default function ProjectEdit() {
@@ -32,8 +32,11 @@ export default function ProjectEdit() {
   const { busy, run } = useAction();
   const [newTime, setNewTime] = useState('12:00');
   const [styleQuery, setStyleQuery] = useState('');
+  const [makeOpen, setMakeOpen] = useState(false);
 
   useEffect(() => { if (!isNew) api<Project>(`/projects/${id}`).then(setP, (e) => toast(e.message, 'error')); }, [id, isNew]);
+  const [tz, setTz] = useState<string | null>(null);
+  useEffect(() => { api<{ timezone: string }>('/timezone').then((r) => setTz(r.timezone), () => {}); }, []);
   const set = <K extends keyof Project>(k: K, v: Project[K]) => setP((x) => ({ ...x!, [k]: v }));
 
   const grouped = useMemo(() => {
@@ -58,12 +61,12 @@ export default function ProjectEdit() {
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">{isNew ? 'New project' : p.name}</h1>
         <div className="flex gap-2">
-          {!isNew && <Button icon={<Sparkles className="size-4" />} loading={busy === 'run'}
-            onClick={() => run('run', async () => { const v = await post(`/projects/${id}/run`); nav(`/videos/${v.id}`); })}>Make a video now</Button>}
+          {!isNew && <Button icon={<Sparkles className="size-4" />} onClick={() => setMakeOpen(true)}>Make a video now</Button>}
           <Button variant="primary" loading={busy === 'save'} onClick={save}>{isNew ? 'Create project' : 'Save changes'}</Button>
         </div>
       </div>
 
+      {!isNew && <MakeVideoModal projectId={Number(id)} parts={p.series_parts} open={makeOpen} onClose={() => setMakeOpen(false)} />}
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="space-y-4 lg:col-span-2">
           <Section title="Basics" description="What the channel is about. Research and scripts follow this.">
@@ -80,6 +83,45 @@ export default function ProjectEdit() {
           <Section title="Current focus" description="An angle within the niche that research prefers. The learning loop proposes changes here (a “shift”); you can also set it yourself.">
             <input className="input" value={p.focus ?? ''} onChange={(e) => set('focus', e.target.value)} placeholder="None — any topic in the niche" />
             {p.next_style && <p className="mt-2 text-xs text-accent-700 dark:text-accent-300">The next video will try <b>{p.next_style.replace('skill:', '')}</b> once.</p>}
+          </Section>
+
+          <Section title="Content" description="What kind of videos this project makes. Fiction turns the research step into story development.">
+            <div className="grid gap-2 sm:grid-cols-2">
+              {([['factual', 'Factual', 'Researched from the web: real topics, checked facts and sources'], ['fiction', 'Fiction', 'Original stories: invented characters and plots (web search only for genre ideas and authentic detail)']] as const).map(([id, label, hint]) => (
+                <button key={id} type="button" onClick={() => set('content_type', id)}
+                  className={`rounded-xl border p-3 text-left transition ${(p.content_type ?? 'factual') === id ? 'border-accent-500 bg-accent-50 ring-4 ring-accent-500/10 dark:bg-accent-500/10' : 'border-zinc-200 hover:border-zinc-300 dark:border-zinc-700'}`}>
+                  <div className="text-sm font-medium">{label}</div>
+                  <div className="text-xs text-zinc-500">{hint}</div>
+                </button>
+              ))}
+            </div>
+          </Section>
+
+          <Section title="Videos or mini-series" description="A mini-series project only makes series: every “Make a video now” and every autopilot run starts a whole series. Changes apply to new runs; series already started keep their parts.">
+            <div className="grid gap-2 sm:grid-cols-2">
+              {[{ series: false, label: 'Single videos', hint: 'Each video has its own topic' }, { series: true, label: 'Mini-series', hint: 'Connected parts with one plan, look and voice, published in order' }].map((o) => {
+                const on = o.series === (p.series_parts ?? 1) > 1;
+                return (
+                  <button key={o.label} type="button" onClick={() => set('series_parts', o.series ? ((p.series_parts ?? 1) > 1 ? p.series_parts! : 4) : 1)}
+                    className={`rounded-xl border p-3 text-left transition ${on ? 'border-accent-500 bg-accent-50 ring-4 ring-accent-500/10 dark:bg-accent-500/10' : 'border-zinc-200 hover:border-zinc-300 dark:border-zinc-700'}`}>
+                    <div className="text-sm font-medium">{o.label}</div>
+                    <div className="text-xs text-zinc-500">{o.hint}</div>
+                  </button>
+                );
+              })}
+            </div>
+            {(p.series_parts ?? 1) > 1 && (
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <label className="label !mb-0">Parts per series</label>
+                <div className="flex gap-1">
+                  {[2, 3, 4, 5, 6, 7, 8].map((n) => (
+                    <button key={n} type="button" onClick={() => set('series_parts', n)}
+                      className={`size-9 rounded-lg border text-sm tabular-nums transition ${p.series_parts === n ? 'border-accent-500 bg-accent-50 font-semibold text-accent-700 ring-2 ring-accent-500/20 dark:bg-accent-500/15 dark:text-accent-100' : 'border-zinc-200 hover:border-zinc-300 dark:border-zinc-700'}`}>{n}</button>
+                  ))}
+                </div>
+                <span className="text-xs text-zinc-500">Each part is made after the one before it is published (or press Start now on it). With autopilot on, a new series starts once the last one is out; the daily cap counts series.</span>
+              </div>
+            )}
           </Section>
 
           <Section title="Format">
@@ -111,8 +153,11 @@ export default function ProjectEdit() {
                   <div className="flex flex-wrap gap-1.5">
                     {list.map((s) => {
                       const on = p.styles!.includes(s.slug);
+                      if (s.unavailable && !on) return <span key={s.slug} title="Draws with an image generator, and none is set up on this machine (the library's Codex image tool). Never chosen for a video until one is."
+                        className="cursor-not-allowed rounded-full bg-zinc-50 px-3 py-1 text-xs text-zinc-400 line-through dark:bg-zinc-900 dark:text-zinc-600">✦ {s.name}</span>;
                       return <button key={s.slug} type="button" onClick={() => set('styles', on ? p.styles!.filter((x) => x !== s.slug) : [...p.styles!, s.slug])}
-                        className={`rounded-full px-3 py-1 text-xs transition ${on ? 'bg-accent-600 text-white' : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300'}`}>{s.name}</button>;
+                        title={s.unavailable ? 'Needs an image generator that isn’t set up here — videos won’t use it until it is' : undefined}
+                        className={`rounded-full px-3 py-1 text-xs transition ${on ? (s.unavailable ? 'bg-zinc-400 text-white line-through' : 'bg-accent-600 text-white') : 'bg-zinc-100 text-zinc-700 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300'}`}>{s.needs_images ? '✦ ' : ''}{s.name}</button>;
                     })}
                   </div>
                 </div>
@@ -158,7 +203,7 @@ export default function ProjectEdit() {
               })}
             </div>
 
-            <label className="label mt-5">Posting times</label>
+            <label className="label mt-5">Posting times{tz && <span className="font-normal text-zinc-500"> ({tz} · <Link to="/settings" className="underline">change</Link>)</span>}</label>
             <div className="flex flex-wrap gap-1.5">
               {p.post_times!.map((t) => (
                 <span key={t} className="inline-flex items-center gap-1 rounded-full bg-zinc-100 py-1 pl-3 pr-1.5 text-xs dark:bg-zinc-800">{t}

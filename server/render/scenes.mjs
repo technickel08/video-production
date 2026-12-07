@@ -75,11 +75,20 @@ const forceAll = force.includes('all');
 const pages = await Promise.all([...Array(WK)].map(() => openDemo(dir, { w: W, h: H })));
 const procs = new Set();
 const stop = () => { for (const p of procs) p.kill('SIGKILL'); };
+// Any crash: stop the encoders first (otherwise their "no stream" complaints are the last lines anyone sees),
+// then say what actually went wrong.
+const crash = (e) => { stop(); console.error(`render: ${String(e?.message || e).split('\n')[0]}`); process.exit(1); };
+process.on('uncaughtException', crash);
+process.on('unhandledRejection', crash);
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { stop(); process.exit(128 + (sig === 'SIGINT' ? 2 : 15)); });
 const hash = (buf) => crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
+// Heavy styles under software WebGL can take tens of seconds per frame on a small machine (Impasto: ~15 s at
+// 1080×1920 on 2 cores), well past Playwright's 30 s default, so a frame gets up to 10 minutes. A real hang is
+// still caught by the render step's overall time limit.
+const FRAME_TIMEOUT = 10 * 60_000;
 async function frame(page, f) {
   await page.evaluate((t) => window.render(t), f / FPS);
-  return page.screenshot({ type: 'jpeg', quality: 95 });
+  return page.screenshot({ type: 'jpeg', quality: 95, timeout: FRAME_TIMEOUT });
 }
 // A probe frame is drawn twice before it is captured: the first draw of a moment can differ slightly while the page is still
 // loading images for it, so only the settled second draw is stable enough to compare between runs.

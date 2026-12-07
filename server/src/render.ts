@@ -46,11 +46,21 @@ function runCmd(cmd: string, args: string[], o: { cwd: string; env?: Record<stri
   });
 }
 
-/** Which WebGL backend to draw with: the Settings choice, else what the film's build.sh asks for, else the library default. */
-function glBackend(filmDir: string): string {
+/** A real GPU this process can draw on (NVIDIA, or a DRM render node from AMD/Intel drivers). */
+const hasGpu = () => fs.existsSync('/dev/nvidia0') || (fs.existsSync('/dev/dri') && fs.readdirSync('/dev/dri').some((n) => n.startsWith('renderD')));
+
+/**
+ * Which WebGL backend to draw with: the Settings choice, else what the film's build.sh asks for, else — on a Linux
+ * machine without a GPU — SwiftShader. Left to itself, Chrome there starts WebGL on the VM's virtual Vulkan device and
+ * then drops the context as soon as a second page opens, so every film using WebGL failed to render.
+ */
+export function glBackend(filmDir: string): string {
   const s = getSetting<string>('render_gl', '');
   if (/^[a-z0-9_-]+$/i.test(s)) return s;
-  try { return /LEMO_ANGLE=([A-Za-z0-9_-]+)/.exec(fs.readFileSync(path.join(filmDir, 'build.sh'), 'utf8'))?.[1] ?? ''; } catch { return ''; }
+  let asked = '';
+  try { asked = /LEMO_ANGLE=([A-Za-z0-9_-]+)/.exec(fs.readFileSync(path.join(filmDir, 'build.sh'), 'utf8'))?.[1] ?? ''; } catch {}
+  if (asked) return asked;
+  return process.platform === 'linux' && !hasGpu() ? 'swiftshader' : '';
 }
 
 export const renderWorkers = () => getSetting<number>('render_workers', 0) || Math.max(1, Math.min(6, os.cpus().length));

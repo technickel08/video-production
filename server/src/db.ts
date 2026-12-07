@@ -111,6 +111,12 @@ CREATE TABLE IF NOT EXISTS skills (
   repo TEXT NOT NULL, subpath TEXT NOT NULL DEFAULT '', ref TEXT, card TEXT NOT NULL,
   status TEXT NOT NULL, path TEXT, found_at TEXT NOT NULL, installed_at TEXT
 );
+CREATE TABLE IF NOT EXISTS series (
+  id INTEGER PRIMARY KEY,
+  project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  title TEXT NOT NULL DEFAULT '', topic TEXT, parts INTEGER NOT NULL,
+  experiment INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY, kind TEXT NOT NULL, project_id INTEGER, status TEXT NOT NULL,
   started_at TEXT NOT NULL, finished_at TEXT, error TEXT, log_path TEXT, cost_usd REAL
@@ -138,6 +144,19 @@ addColumn('projects', 'analyzed_at', `TEXT`);
 addColumn('projects', 'next_style', `TEXT`);
 addColumn('projects', 'extra_skills', `TEXT NOT NULL DEFAULT '[]'`);
 addColumn('projects', 'voice_pool', `TEXT NOT NULL DEFAULT '[]'`);
+// A topic the owner gave for this one video (research works on it instead of picking one).
+addColumn('videos', 'custom_topic', `TEXT`);
+// Experiments are made for the owner only: never auto-published and not counted by autopilot.
+addColumn('videos', 'experiment', `INTEGER NOT NULL DEFAULT 0`);
+// Mini-series: the series a video belongs to, and its part number (1-based).
+addColumn('videos', 'series_id', `INTEGER REFERENCES series(id) ON DELETE SET NULL`);
+addColumn('videos', 'episode', `INTEGER`);
+// The owner pressed "Start now" on a series part: it doesn't wait for the part before it to be published.
+addColumn('videos', 'start_early', `INTEGER NOT NULL DEFAULT 0`);
+// 1 = single videos; 2+ = a mini-series project: every run makes a series of this many parts.
+addColumn('projects', 'series_parts', `INTEGER NOT NULL DEFAULT 1`);
+// 'factual' (researched, sourced) or 'fiction' (original stories: research becomes story development).
+addColumn('projects', 'content_type', `TEXT NOT NULL DEFAULT 'factual'`);
 
 export const VISIBILITIES = ['public', 'unlisted', 'private'] as const;
 export type Visibility = (typeof VISIBILITIES)[number];
@@ -158,11 +177,13 @@ export interface Project {
   voice_pool: string[];
   production_step: boolean; review_steps: boolean;
   adapt_mode: 'ask' | 'auto'; focus: string; analyzed_at: string | null; next_style: string | null; extra_skills: string[];
+  series_parts: number; content_type: 'factual' | 'fiction';
 }
 export interface Video {
   id: number; project_id: number; title: string; topic: string; stage: Stage; status: Status;
   error: string | null; note: string | null; produce_attempts: number; retry_at: string | null; archived_from: string | null;
   scheduled_at: string | null; created_at: string; updated_at: string; visibility: Visibility;
+  custom_topic: string | null; experiment: number; series_id: number | null; episode: number | null; start_early: number;
 }
 export const STAGES = ['research', 'script', 'production', 'produce', 'render', 'check', 'approval', 'publish', 'done'] as const;
 export type Stage = (typeof STAGES)[number];

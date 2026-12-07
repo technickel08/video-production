@@ -18,6 +18,8 @@ Produce a finished video with the **lemo-opuscar** skill. This is an automated, 
 - No material of the user's own: draw or generate everything; no real brands, logos or people's likenesses.
 - Notes from the owner: {{notes}}
 
+{{mode}}
+{{series}}
 {{revision}}
 
 {{resume}}
@@ -40,7 +42,7 @@ Drawing every frame of the full film takes hours on this machine, so the server 
 Leave in `{{film_dir}}`:
 - The page (`index.html` and its code) with `window.DUR`, `window.render(t)` and `window.READY` as the library requires. `render(t)` must draw frame `t` from `t` alone, the same way whatever frame was drawn before (the server draws scenes in parallel and out of order).
 - `scenes.json`: the film's scenes in order, each with a short unique id and its start in seconds: `{"fps": 24, "scenes": [{"id": "s01", "start": 0}, {"id": "s02", "start": 6.4}, …]}`. The first scene starts at 0; each scene runs until the next one starts, and the last until `window.DUR`. Put a boundary at every cut or new shot (typically 8–25 scenes for a few minutes of film), so one fix touches as little as possible. Use the film's frame rate (24 unless `STYLE.md` sets another).
-- `build.sh`, the one-command build, written so that **when `out/video.mp4` already exists it does not render**: it only mixes the audio, muxes and writes `film.mp4` (H.264 video, AAC audio, about −14 LUFS), using `out/video.mp4` as the picture. For example `[ -f "$HERE/out/video.mp4" ] || node core/render/video.mjs …` before the mix and `mux.sh` lines. If the film needs a WebGL backend, set `LEMO_ANGLE` in it as usual.
+- `build.sh`, the one-command build. The server runs it from a different folder, and it may change into the library folder, so it and every helper script it runs must find files by absolute paths from their own location (e.g. `HERE=$(cd "$(dirname "$0")" && pwd)` in shell, `os.path.dirname(os.path.abspath(__file__))` in Python), never relative to the current folder. Write it so that **when `out/video.mp4` already exists it does not render**: it only mixes the audio, muxes and writes `film.mp4` (H.264 video, AAC audio, about −14 LUFS), using `out/video.mp4` as the picture. For example `[ -f "$HERE/out/video.mp4" ] || node core/render/video.mjs …` before the mix and `mux.sh` lines. If the film needs a WebGL backend, set `LEMO_ANGLE` in it as usual.
 - `poster.jpg` (a still from `still.mjs`), `film.srt` when there is narration, `TREATMENT.md` and `CREDITS`, plus everything else DIRECTOR.md §11 lists except the film file itself.
 - Subtitles in sync with the voice timings, no black frames in your stills.
 

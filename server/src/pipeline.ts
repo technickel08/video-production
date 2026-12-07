@@ -7,6 +7,8 @@ import { cancelRender } from './render.ts';
 import { videoDir } from './paths.ts';
 import { recordUsage, backfillUsage } from './usage.ts';
 import { syncVideoSoon } from './storage.ts';
+import { publishFloor, createSeries, SERIES_GATE } from './series.ts';
+import { ownerTimeZone, zonedParts, zonedTime, startOfZonedDay } from './tz.ts';
 
 const WORK_STAGES: Stage[] = ['research', 'script', 'production', 'produce', 'render', 'check'];
 /** Steps you can review before the next one starts. The film itself is reviewed at the final approval. */
@@ -47,8 +49,20 @@ export async function runSideJob(name: string, fn: () => Promise<void>): Promise
 }
 export const setUsageWait = (retryAt: string) => setSettingSafe('usage_wait_until', retryAt);
 
-export function createVideo(projectId: number): Video {
-  const r = run(`INSERT INTO videos(project_id, stage, status, created_at, updated_at) VALUES (?, 'research', 'queued', ?, ?)`, projectId, now(), now());
+export interface NewVideo {
+  /** Research this topic instead of choosing one. */
+  topic?: string;
+  /** Made for the owner only: never auto-published, not counted by autopilot. Can still be published by hand. */
+  experiment?: boolean;
+}
+/** Start a run for a project: one video, or a whole series (part 1) when the project makes mini-series. */
+export function createVideo(projectId: number, opts: NewVideo = {}): Video {
+  const project = getProject(projectId);
+  if (!project) throw new Error('project not found');
+  if (project.series_parts > 1) return createSeries(projectId, { ...opts, parts: project.series_parts });
+  const topic = opts.topic?.trim().slice(0, 2000) || null;
+  const r = run(`INSERT INTO videos(project_id, stage, status, custom_topic, experiment, created_at, updated_at) VALUES (?, 'research', 'queued', ?, ?, ?, ?)`,
+    projectId, topic, opts.experiment ? 1 : 0, now(), now());
   const v = getVideo(Number(r.lastInsertRowid))!;
   fs.mkdirSync(videoDir(projectId, v.id), { recursive: true });
   changed('video', v.id);
@@ -66,6 +80,7 @@ function nextJob(render = false): Video | undefined {
   if (getSetting('paused', false)) return;
   return get<Video>(`SELECT v.* FROM videos v JOIN projects p ON p.id=v.project_id
     WHERE (v.status='queued' OR v.status='waiting_usage') AND (v.retry_at IS NULL OR v.retry_at<=?) AND (v.stage='render')=?
+      AND ${SERIES_GATE}
     ORDER BY CASE v.status WHEN 'waiting_usage' THEN 0 ELSE 1 END, v.created_at LIMIT 1`, now(), render ? 1 : 0);
 }
 
@@ -139,7 +154,8 @@ async function runStage(v: Video, project: Project) {
   run(`UPDATE stage_runs SET status='done', finished_at=? WHERE id=?`, now(), runId);
   syncVideoSoon(v.id);
 
-  if (stage === 'check' && res.redo) {
+  // The quality check, or a build script that broke after rendering, sends the video back to the film step with the problems.
+  if ((stage === 'check' || stage === 'render') && res.redo) {
     const issues = res.redo.map((i) => `- ${i}`).join('\n');
     if (cur.produce_attempts >= MAX_PRODUCE_ATTEMPTS) {
       updateVideo(v.id, { status: 'failed', error: `Quality check failed after ${cur.produce_attempts} attempts:\n${issues}` });
@@ -152,15 +168,17 @@ async function runStage(v: Video, project: Project) {
   }
 
   const next = nextStage(project, stage);
-  if (next && project.review_steps && REVIEW_STAGES.includes(stage)) {
+  // Parts 2+ of a series take their research from the plan the owner already reviewed with part 1.
+  const planned = stage === 'research' && (cur.episode ?? 1) > 1;
+  if (next && project.review_steps && REVIEW_STAGES.includes(stage) && !planned) {
     updateVideo(v.id, { status: 'awaiting_review' });
     notify(`${STAGE_NAME[stage]} ready for review`, getVideo(v.id)!.title || `Video #${v.id}`);
   } else if (next) {
     updateVideo(v.id, { stage: next, status: 'queued' });
   } else {
     updateVideo(v.id, { stage: 'approval', status: 'awaiting_approval', note: null });
-    if (project.auto_publish) approve(v.id);
-    else notify('Ready for approval', cur.title || `Video #${v.id}`);
+    if (project.auto_publish && !cur.experiment && tryApprove(v.id)) { /* scheduled */ }
+    else notify(cur.experiment ? 'Experiment ready to watch' : 'Ready for approval', cur.title || `Video #${v.id}`);
   }
   changed('video', v.id);
 }
@@ -179,7 +197,11 @@ export function approve(videoId: number, scheduledAt?: string, visibility?: stri
   const project = getProject(v.project_id)!;
   if (visibility && !['public', 'unlisted', 'private'].includes(visibility)) throw new Error('visibility must be public, unlisted or private');
   const vis = visibility ?? (v.status === 'awaiting_approval' ? project.visibility : v.visibility) ?? 'public';
-  const when = scheduledAt ? new Date(scheduledAt).toISOString() : (v.scheduled_at && v.scheduled_at > now() ? v.scheduled_at : nextSlot(project, videoId));
+  // Series parts go out in order, after the parts before them.
+  const floor = publishFloor(v);
+  if (floor && scheduledAt && new Date(scheduledAt).toISOString() <= floor) throw new Error(`Part ${v.episode} must go out after part ${v.episode! - 1} (${new Date(floor).toLocaleString()}).`);
+  const when = scheduledAt ? new Date(scheduledAt).toISOString()
+    : (v.scheduled_at && v.scheduled_at > now() && (!floor || v.scheduled_at > floor) ? v.scheduled_at : nextSlot(project, videoId, floor && floor > now() ? new Date(floor) : undefined));
   const channels = all<{ id: number; platform: string }>(`SELECT c.id, c.platform FROM channels c JOIN project_channels pc ON pc.channel_id=c.id
     WHERE pc.project_id=? AND c.status='connected'`, project.id)
     // Instagram's API can only post public Reels.
@@ -193,6 +215,15 @@ export function approve(videoId: number, scheduledAt?: string, visibility?: stri
   }
   updateVideo(videoId, { stage: 'publish', status: channels.length ? 'scheduled' : 'ready_to_publish', scheduled_at: when, error: null, visibility: vis as any });
   changed('video', videoId);
+  // With auto-publish, later parts that finished first were waiting for this one.
+  if (v.series_id && project.auto_publish && !v.experiment) {
+    const nextPart = get<Video>(`SELECT * FROM videos WHERE series_id=? AND episode>? AND status NOT IN ('rejected','archived') ORDER BY episode LIMIT 1`, v.series_id, v.episode);
+    if (nextPart?.status === 'awaiting_approval') tryApprove(nextPart.id);
+  }
+}
+/** Approve if allowed now (e.g. not waiting for an earlier series part); false otherwise. */
+function tryApprove(videoId: number): boolean {
+  try { approve(videoId); return true; } catch { return false; }
 }
 
 /** Accept a reviewed step (research, script or production) and start the next one. */
@@ -274,7 +305,7 @@ export function cancelVideo(videoId: number) {
 
 // ─── Scheduling helpers ──────────────────────────────────────────────────────
 /** Next free posting slot for a project, at least 20 minutes from now. */
-export function nextSlot(p: Project, excludeVideo?: number, from = new Date()): string {
+export function nextSlot(p: Project, excludeVideo?: number, from = new Date(), tz = ownerTimeZone()): string {
   // Slots used by videos, and by posts still to go out (e.g. older videos being posted to a newly added channel).
   const taken = new Set(all<{ scheduled_at: string }>(`SELECT scheduled_at FROM videos WHERE project_id=? AND scheduled_at IS NOT NULL AND id<>? AND status IN ('scheduled','ready_to_publish','published')
     UNION SELECT p.scheduled_at FROM posts p JOIN videos v ON v.id=p.video_id WHERE v.project_id=? AND v.id<>? AND p.status IN ('pending','scheduled')`,
@@ -282,26 +313,88 @@ export function nextSlot(p: Project, excludeVideo?: number, from = new Date()): 
   const times = (p.post_times.length ? p.post_times : ['18:00']).slice().sort();
   const days = p.post_days.length ? p.post_days : [0, 1, 2, 3, 4, 5, 6];
   const earliest = from.getTime() + 20 * 60_000;
+  // Posting times and days are the owner's wall-clock time, not the server's (which usually runs in UTC).
+  const start = zonedParts(from, tz);
   for (let d = 0; d < 60; d++) {
-    const day = new Date(from); day.setDate(day.getDate() + d);
-    if (!days.includes(day.getDay())) continue;
+    const date = new Date(Date.UTC(start.y, start.mo - 1, start.d + d)); // calendar arithmetic only
+    if (!days.includes(date.getUTCDay())) continue;
     for (const t of times) {
       const [h, m] = t.split(':').map(Number);
-      const slot = new Date(day); slot.setHours(h, m || 0, 0, 0);
+      const slot = zonedTime(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), h, m || 0, tz);
       if (slot.getTime() >= earliest && !taken.has(slot.getTime())) return slot.toISOString();
     }
   }
   return new Date(earliest).toISOString();
 }
 
+/**
+ * Move queued videos onto the current posting slots (e.g. after the timezone changes). Only videos not yet
+ * handed to any platform move; they keep their order, so series parts stay in sequence.
+ */
+export function reslotPending(): { moved: number; skipped: number } {
+  let moved = 0, skipped = 0;
+  for (const r of all<{ id: number }>('SELECT id FROM projects')) {
+    const p = getProject(r.id)!;
+    const vids = all<Video>(`SELECT * FROM videos WHERE project_id=? AND stage='publish' AND status IN ('scheduled','ready_to_publish')
+      AND scheduled_at > ? ORDER BY scheduled_at, id`, p.id, now());
+    let floor = new Date();
+    for (const v of vids) {
+      const handed = get<{ n: number }>(`SELECT COUNT(*) n FROM posts WHERE video_id=? AND status IN ('scheduled','uploading','published')`, v.id)!.n;
+      if (handed) { skipped++; if (v.scheduled_at! > floor.toISOString()) floor = new Date(v.scheduled_at!); continue; }
+      const when = nextSlot(p, v.id, floor);
+      floor = new Date(when);
+      if (when === v.scheduled_at) continue;
+      run(`UPDATE posts SET scheduled_at=? WHERE video_id=? AND status IN ('pending','failed')`, when, v.id);
+      run('UPDATE videos SET scheduled_at=?, updated_at=? WHERE id=?', when, now(), v.id);
+      changed('video', v.id);
+      moved++;
+    }
+  }
+  return { moved, skipped };
+}
+
 /** Autopilot: keep each project's pipeline fed, up to its daily cap. */
 export function autopilot() {
   if (getSetting('paused', false)) return;
-  const start = new Date(); start.setHours(0, 0, 0, 0);
+  const start = startOfZonedDay(new Date(), ownerTimeZone());
   for (const r of all('SELECT id FROM projects WHERE active=1 AND autopilot=1')) {
     const p = getProject(r.id)!;
-    const today = get<{ n: number }>('SELECT COUNT(*) n FROM videos WHERE project_id=? AND created_at>=?', p.id, start.toISOString())!.n;
-    const inFlight = get<{ n: number }>(`SELECT COUNT(*) n FROM videos WHERE project_id=? AND status IN ('queued','running','waiting_usage')`, p.id)!.n;
+    if (p.series_parts > 1) { autopilotSeries(p, start); continue; }
+    // Experiments and series are the owner's own runs: they don't use up the daily cap or hold back the autopilot.
+    const today = get<{ n: number }>('SELECT COUNT(*) n FROM videos WHERE project_id=? AND created_at>=? AND experiment=0 AND series_id IS NULL', p.id, start.toISOString())!.n;
+    const inFlight = get<{ n: number }>(`SELECT COUNT(*) n FROM videos WHERE project_id=? AND experiment=0 AND series_id IS NULL AND status IN ('queued','running','waiting_usage')`, p.id)!.n;
     if (today < p.daily_cap && inFlight === 0) createVideo(p.id);
   }
+}
+
+/**
+ * Mini-series projects: one series at a time. A new one starts when every part of the last is finished, fewer
+ * parts are waiting to go out than one series holds (so the posting queue doesn't pile up), and the daily cap
+ * (counted in series) allows it.
+ */
+function autopilotSeries(p: Project, dayStart: Date) {
+  const own = `v.project_id=? AND v.experiment=0 AND v.series_id IS NOT NULL`;
+  const unfinished = get<{ n: number }>(`SELECT COUNT(*) n FROM videos v WHERE ${own} AND v.status NOT IN ('scheduled','ready_to_publish','published','rejected','archived')`, p.id)!.n;
+  const backlog = get<{ n: number }>(`SELECT COUNT(*) n FROM videos v WHERE ${own} AND v.status IN ('scheduled','ready_to_publish')`, p.id)!.n;
+  const today = get<{ n: number }>(`SELECT COUNT(*) n FROM series WHERE project_id=? AND experiment=0 AND created_at>=?`, p.id, dayStart.toISOString())!.n;
+  if (!unfinished && backlog < p.series_parts && today < p.daily_cap) createVideo(p.id);
+}
+
+// ─── Whole-series actions ────────────────────────────────────────────────────
+const seriesParts = (seriesId: number) => all<Video>('SELECT * FROM videos WHERE series_id=? ORDER BY episode', seriesId);
+
+/** Stop a series: every part not yet uploaded is stopped and archived (files kept). Uploaded or published parts stay. */
+export function stopSeries(seriesId: number) {
+  let stopped = 0, kept = 0;
+  for (const v of seriesParts(seriesId)) {
+    if (v.status === 'archived') continue;
+    try { archive(v.id); stopped++; } catch { kept++; }
+  }
+  return { stopped, kept };
+}
+/** Undo Stop: archived parts go back to where they were (parts still to be made wait their turn again). */
+export function resumeSeries(seriesId: number) {
+  let resumed = 0;
+  for (const v of seriesParts(seriesId)) if (v.status === 'archived') { unarchive(v.id); resumed++; }
+  return { resumed };
 }

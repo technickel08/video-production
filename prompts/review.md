@@ -12,7 +12,7 @@ Judge the video as a viewer on {{platforms}} would. Fail it only for real proble
 - content errors: claims that contradict the research, misspellings in on-screen text, anything unsafe for the platforms;
 - a mismatch with the script (wrong topic, missing key beats);
 - a dead opening: in `hook.jpg`, the first three seconds are blank, a static title card or logo, or nothing changes between the frames; or the first subtitle line is a greeting or intro rather than the script's hook.
-
+{{mode}}
 Write `review.json` in the current folder:
 ```json
 { "pass": true, "score": 0, "hook_score": 0, "issues": ["specific, fixable problem …"], "summary": "one sentence" }

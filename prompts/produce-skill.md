@@ -17,6 +17,8 @@ Produce a finished video with the **{{skill_name}}** skill. This is an automated
 - No material of the user's own: draw or generate everything; no real brands, logos or people's likenesses.
 - Notes from the owner: {{notes}}
 
+{{mode}}
+{{series}}
 {{revision}}
 
 {{resume}}

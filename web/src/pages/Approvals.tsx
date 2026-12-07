@@ -3,6 +3,7 @@ import { Check, MessageSquare, CheckCircle2, FileText, Archive } from 'lucide-re
 import { useData } from '../live';
 import { post, fileUrl, ago, STAGE_LABEL, type Video } from '../api';
 import { Button, PageHeader, Empty, useAction, toast } from '../ui';
+import { ExperimentBadge, PartBadge } from '../components';
 
 export default function Approvals() {
   const { data: videos } = useData<Video[]>('/videos');
@@ -41,11 +42,13 @@ export default function Approvals() {
               <video controls playsInline preload="metadata" poster={fileUrl(v.id, 'poster.jpg', v.updated_at)} src={fileUrl(v.id, 'final.mp4', v.updated_at)}
                 className={`w-full bg-black ${v.aspect_ratio === '9:16' ? 'aspect-[9/16] max-h-[520px]' : 'aspect-video'}`} />
               <div className="flex flex-1 flex-col p-4">
-                <Link to={`/videos/${v.id}`} className="font-semibold leading-snug hover:text-accent-600">{v.title}</Link>
+                <div className="flex items-start gap-2"><Link to={`/videos/${v.id}`} className="font-semibold leading-snug hover:text-accent-600">{v.title}</Link>{!!v.series_parts && <PartBadge episode={v.episode!} parts={v.series_parts} />}{!!v.experiment && <ExperimentBadge />}</div>
                 <div className="mt-1 text-xs text-zinc-500">{v.project_name} · ready {ago(v.updated_at)}</div>
                 <div className="mt-auto flex gap-2 pt-4">
-                  <Button variant="primary" className="flex-1" icon={<Check className="size-4" />} loading={busy === `a${v.id}`}
-                    onClick={() => run(`a${v.id}`, async () => { await post(`/videos/${v.id}/approve`); toast('Approved and scheduled'); })}>Approve</Button>
+                  {/* Experiments are never published with one click: publishing one is a choice made on its page. */}
+                  {v.experiment ? <Link to={`/videos/${v.id}`} className="flex-1"><Button className="w-full" icon={<Check className="size-4" />}>Publish…</Button></Link>
+                    : <Button variant="primary" className="flex-1" icon={<Check className="size-4" />} loading={busy === `a${v.id}`}
+                    onClick={() => run(`a${v.id}`, async () => { await post(`/videos/${v.id}/approve`); toast('Approved and scheduled'); })}>Approve</Button>}
                   <Link to={`/videos/${v.id}`}><Button icon={<MessageSquare className="size-4" />}>Review</Button></Link>
                   <Button icon={<Archive className="size-4" />} title="Archive for later" loading={busy === `x${v.id}`}
                     onClick={() => run(`x${v.id}`, async () => { await post(`/videos/${v.id}/archive`); toast('Archived — find it in Pipeline → Show archived'); })} />

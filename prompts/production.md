@@ -13,6 +13,8 @@ You are the production designer of an automated short-video pipeline. You turn a
 - Read `script.md`, `metadata.json` and `research.md` in the current folder.
 - {{style_rules}}
 
+{{mode}}
+{{series}}
 {{revision}}
 {{performance}}
 

@@ -5,7 +5,12 @@ export async function api<T = any>(path: string, init: RequestInit & { json?: un
     headers: json !== undefined ? { 'content-type': 'application/json', ...rest.headers } : rest.headers,
     body: json !== undefined ? JSON.stringify(json) : rest.body,
   });
-  const body = await res.json().catch(() => ({}));
+  const text = await res.text();
+  let body: any = {};
+  if (text) {
+    try { body = JSON.parse(text); }
+    catch { throw new Error(res.ok ? 'The server answered with a web page instead of data. It is probably running older code: restart it.' : `Request failed (${res.status})`); }
+  }
   if (res.status === 401 && !path.startsWith('/auth/') && window.location.pathname !== '/login') { window.location.assign('/login'); return new Promise<T>(() => {}); }
   if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
   return body as T;
@@ -33,11 +38,23 @@ export interface Project {
   voice_name: string; voice_pool: string[]; voice_speed: number; voice_style: string; music_mood: string; production_step: boolean; review_steps: boolean;
   adapt_mode: 'ask' | 'auto'; focus: string; analyzed_at: string | null; next_style: string | null; extra_skills: string[];
   adapt_stats?: { approved: number; dismissed: number }; pending_proposals?: number;
+  /** 1 = single videos; 2+ = every run makes a series of this many parts. */ series_parts: number;
+  /** fiction: research writes an original story instead of researching facts. */ content_type: 'factual' | 'fiction';
 }
 export interface Video {
   id: number; project_id: number; project_name?: string; title: string; topic: string; stage: Stage; status: Status;
   error: string | null; note: string | null; scheduled_at: string | null; created_at: string; updated_at: string;
   has_poster?: boolean; aspect_ratio?: string; retry_at: string | null; produce_attempts: number; visibility: Visibility; production_step?: number | boolean;
+  /** The topic the owner asked for, if any. */ custom_topic?: string | null;
+  /** Made for the owner only: never auto-published. */ experiment?: number | boolean;
+  series_id?: number | null; episode?: number | null; series_title?: string | null; series_parts?: number | null;
+  /** A series part held back until an earlier part is published / finished / has its script. */ waiting_for?: Waiting | null;
+}
+export interface Waiting { episode: number; for: 'script' | 'published' | 'finished' }
+export const waitingText = (w: Waiting) => w.for === 'script' ? `Waits for part ${w.episode}’s script` : `Waits for part ${w.episode} to be ${w.for}`;
+export interface SeriesInfo {
+  id: number; title: string; parts: number; pitch: string | null;
+  episodes: { episode: number; planned_title: string | null; id: number | null; title: string | null; stage: Stage | null; status: Status | null; scheduled_at: string | null; waiting_for: Waiting | null }[];
 }
 export interface Run { id: number; stage: Stage; status: string; started_at: string; finished_at: string | null; error: string | null;
   cost_usd: number | null; turns: number | null; tokens_new: number | null; tokens_cached: number | null; tokens_out: number | null; model: string | null; }
@@ -46,7 +63,7 @@ export interface Post { id: number; platform: string; status: string; scheduled_
 export interface VideoDetail extends Video {
   project: Project; meta: { title?: string; description?: string; hashtags?: string[]; style?: string; voice?: string } | null;
   hook: { hook_score: number; title_score: number; hook_line?: string; pass: boolean; issues?: string[]; better_hooks?: string[]; better_titles?: string[] } | null;
-  runs: Run[]; artifacts: Artifact[]; posts: Post[]; missing_channels: { id: number; platform: string; name: string }[]; stats: { date: string; views: number; likes: number; comments: number; platform: string }[]; running: boolean;
+  runs: Run[]; artifacts: Artifact[]; posts: Post[]; series: SeriesInfo | null; missing_channels: { id: number; platform: string; name: string }[]; stats: { date: string; views: number; likes: number; comments: number; platform: string }[]; running: boolean;
 }
 export interface BackfillEntry { id: number; platform: string; name: string; missing: number; video_ids: number[]; }
 export interface Channel { id: number; platform: 'youtube' | 'instagram'; name: string; status: string; projects: number[]; created_at: string; }
@@ -67,7 +84,7 @@ export interface LearningData {
 }
 export interface SkillCard { summary?: string; makes_full_video?: boolean; better_because?: string; sample_url?: string; runs?: string; network?: string; needs_keys?: string[]; license?: string; last_commit?: string; stars?: number; risk?: 'low' | 'medium' | 'high'; risk_notes?: string; recommendation?: 'add' | 'watch' | 'skip'; }
 export interface SkillRow { id: number; slug: string; name: string; kind: string; repo: string; subpath: string; ref: string | null; card: SkillCard; status: string; path: string | null; found_at: string; installed_at: string | null; }
-export interface Style { slug: string; name: string; category: string; }
+export interface Style { slug: string; name: string; category: string; needs_images?: boolean; /** ✦ style and no image generator on this machine. */ unavailable?: boolean; }
 
 export const STAGE_LABEL: Record<Stage, string> = {
   research: 'Research', script: 'Script', production: 'Production', produce: 'Video', render: 'Render', check: 'Check', approval: 'Approval', publish: 'Publish', done: 'Done',

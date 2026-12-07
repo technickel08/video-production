@@ -3,14 +3,16 @@ import { voiceBrief, voicePool } from './voices.ts';
 import { playbookText } from './learning.ts';
 import { skillStyleText, styleInfo, extraSkillsText, STYLE_PREFIX } from './skills.ts';
 import path from 'node:path';
-import { all, getSetting, run, now, type Project, type Video } from './db.ts';
+import { all, get, getSetting, run, now, type Project, type Video } from './db.ts';
 import { PROMPTS_DIR, SKILL_DIR, LIB_DIR, videoDir } from './paths.ts';
 import { runClaude, describeEvent, type ClaudeResult } from './claude.ts';
 import { probe, ffmpeg, loudness } from './tools.ts';
-import { styleListText, listStyles } from './styles.ts';
+import { styleListText, listStyles, styleUsable } from './styles.ts';
 import { logLine } from './events.ts';
 import { renderScenes, finishFilm } from './render.ts';
 import { ensureLocalFile, ensureFilmFolder } from './storage.ts';
+import { fictionRules, fictionReview, storyEditVars } from './fiction.ts';
+import { acceptPlan, writeEpisodeResearch, lockedLook, seriesDirs, planBrief, seriesBrief } from './series.ts';
 
 export interface StageCtx {
   video: Video;
@@ -39,13 +41,15 @@ function template(name: string, vars: Record<string, string | number>) {
 
 function projectVars(p: Project, v: Video) {
   // After the script step, the voice it picked from the shortlist is fixed for the rest of the video.
-  const chosen = v.stage === 'research' || v.stage === 'script' ? undefined : readJson(path.join(videoDir(v.project_id, v.id), 'metadata.json'))?.voice;
+  const chosen = v.stage === 'research' ? undefined : v.stage === 'script' ? lockedLook(v)?.voice : readJson(path.join(videoDir(v.project_id, v.id), 'metadata.json'))?.voice;
   return {
     name: p.name, niche: p.niche, audience: p.audience || 'general', language: p.language, format: p.format,
     duration_sec: p.duration_sec, aspect_ratio: p.aspect_ratio, notes: p.notes || 'none',
     voice: voiceBrief(p, chosen), music: p.music ? (p.music_mood.trim() ? `yes — mood: ${p.music_mood.trim()}` : 'yes') : 'no', captions: yes(p.captions),
     styles: p.styles.length ? p.styles.join(', ') : 'any',
     focus: p.focus.trim() ? `- Current focus for this channel (chosen from past results): ${p.focus.trim()} — prefer topics within it.` : '',
+    series: v.stage === 'script' || v.stage === 'production' || v.stage === 'produce' ? seriesBrief(v, v.stage) : '',
+    mode: p.content_type === 'fiction' ? fictionRules(v.stage, p) : '',
     revision: v.note ? `## Revision requested\nThe previous attempt was not accepted. Fix these points:\n${v.note}\n` : '',
   };
 }
@@ -57,6 +61,8 @@ function readJson(file: string): any {
 function claude(ctx: StageCtx, prompt: string, tools: string[], timeoutMs: number, extra: { addDirs?: string[]; model?: string } = {}) {
   return runClaude({
     cwd: ctx.dir, prompt, tools, logPath: ctx.logPath, timeoutMs, ...extra,
+    // Series parts may read the plan and the earlier parts (scripts, part 1's film).
+    addDirs: [...(extra.addDirs ?? []), ...seriesDirs(ctx.video)],
     // A model chosen for this step in Settings wins over the general one.
     model: extra.model || getSetting<string>(`model_${ctx.video.stage}`, '') || undefined,
     onEvent: (e) => { const t = describeEvent(e); if (t) logLine(ctx.video.id, ctx.video.stage, t); },
@@ -66,21 +72,65 @@ function claude(ctx: StageCtx, prompt: string, tools: string[], timeoutMs: numbe
 // ─── Research ────────────────────────────────────────────────────────────────
 async function research(ctx: StageCtx): Promise<StageResult> {
   const { project: p, video: v, dir } = ctx;
-  const past = all<{ topic: string }>(`SELECT topic FROM videos WHERE project_id=? AND id<>? AND topic<>'' ORDER BY id DESC LIMIT 60`, p.id, v.id);
-  if (mock()) {
+  // Unpublished experiments don't block a topic: the autopilot may still cover it properly later.
+  const past = all<{ topic: string }>(`SELECT topic FROM videos WHERE project_id=? AND id<>? AND topic<>''
+    AND (experiment=0 OR status IN ('scheduled','ready_to_publish','published')) ORDER BY id DESC LIMIT 60`, p.id, v.id);
+  if ((v.episode ?? 1) > 1) {
+    ctx.log(`Series part ${v.episode}: research comes from the series plan`);
+    const err = writeEpisodeResearch(v, dir);
+    if (err) return { ok: false, error: err };
+  } else if (mock()) {
     ctx.log('Mock mode: writing sample research');
-    const topic = `Sample topic #${v.id} about ${p.niche || 'the niche'}`;
+    const topic = v.custom_topic || `Sample topic #${v.id} about ${p.niche || 'the niche'}`;
     fs.writeFileSync(path.join(dir, 'research.md'), `# Research\n\n**Chosen:** ${topic}\n\n- Idea 1 — 8/10\n- Idea 2 — 7/10\n\nSources: https://example.com\n`);
     fs.writeFileSync(path.join(dir, 'topics.json'), JSON.stringify({ chosen: { topic, angle: 'Surprising fact', working_title: topic, why: 'mock' }, ideas: [], facts: [] }, null, 2));
+    if (v.series_id) {
+      const n = get<{ parts: number }>('SELECT parts FROM series WHERE id=?', v.series_id)!.parts;
+      fs.writeFileSync(path.join(dir, 'series.json'), JSON.stringify({ title: `Series: ${topic}`, episodes: Array.from({ length: n }, (_, i) => ({ n: i + 1, title: `Part ${i + 1} of ${topic}`, angle: 'mock', covers: ['a point'], facts: [] })) }, null, 2));
+    }
   } else {
-    const prompt = template('research', { ...projectVars(p, v), performance: playbookText(p.id), past_topics: past.map((x) => `- ${x.topic}`).join('\n') || '- none yet' });
+    const prompt = researchPrompt(p, v, past.map((x) => x.topic));
     const r = await claude(ctx, prompt, ['WebSearch', 'WebFetch', 'Read', 'Write'], 20 * 60_000);
     if (!r.ok) return r;
   }
   const topics = readJson(path.join(dir, 'topics.json'));
   if (!topics?.chosen?.topic) return { ok: false, error: 'research did not produce topics.json with a chosen topic' };
+  if (v.series_id && v.episode === 1) { const err = acceptPlan(v, dir); if (err) return { ok: false, error: err }; }
   run('UPDATE videos SET topic=?, title=?, updated_at=? WHERE id=?', topics.chosen.topic, topics.chosen.working_title || topics.chosen.topic, now(), v.id);
   return { ok: true };
+}
+
+/** The research prompt: a researched topic, or for fiction projects, an original story. */
+export function researchPrompt(p: Project, v: Video, pastTopics: string[]) {
+  const fiction = p.content_type === 'fiction';
+  return template(fiction ? 'story' : 'research', {
+    ...projectVars(p, v), performance: playbookText(p.id), past_topics: pastTopics.map((t) => `- ${t}`).join('\n') || '- none yet',
+    custom_topic: v.custom_topic ? (fiction ? customStoryText(v.custom_topic) : customTopicText(v.custom_topic)) : '', series_plan: planBrief(v, fiction),
+  });
+}
+
+function customStoryText(idea: string) {
+  return `## Story idea from the owner — build on it
+The owner asked for this (their words):
+> ${idea.replace(/\n/g, '\n> ')}
+
+Develop your 5 ideas as variations on this request (and follow any characters, setting, tone or twist it names), then build the best into the story bible.
+`;
+}
+
+/** The owner picked the topic: research it instead of choosing one. */
+function customTopicText(topic: string) {
+  return `## Topic chosen by the owner — this overrides step 2 and 3 below
+The owner asked for a video on this topic (their words):
+> ${topic.replace(/\n/g, '\n> ')}
+
+Do not pick a different topic. Instead:
+- Research this topic thoroughly (web search for current, accurate facts), even if it sits outside the niche or overlaps a past topic.
+- In place of 5 different topics, give up to 5 angles on this topic, score them the same way, and choose the best angle.
+- \`chosen.topic\` must be this topic (you may phrase it as a short clear title); put your chosen angle in \`chosen.angle\`.
+- If the request includes details (angle, tone, points to cover, length hints), follow them.
+- Only if the topic is unsafe or impossible to make factual, say so clearly in \`research.md\` and pick the closest safe version.
+`;
 }
 
 // ─── Script ──────────────────────────────────────────────────────────────────
@@ -95,11 +145,34 @@ async function script(ctx: StageCtx): Promise<StageResult> {
     }, null, 2));
   } else {
     // "Try it on my next video": this video uses the chosen skill; otherwise the project's styles plus added skills.
-    const forced = p.next_style && (p.next_style.startsWith(STYLE_PREFIX) ? skillStyleText([p.next_style]) : styleListText([p.next_style]));
+    // Series parts after the first keep part 1's style.
+    const pick = lockedLook(v)?.style || (v.series_id ? null : p.next_style);
+    const forced = pick && (pick.startsWith(STYLE_PREFIX) ? skillStyleText([pick]) : styleListText([pick]));
     const styleList = forced || [styleListText(p.styles.filter((s) => !s.startsWith(STYLE_PREFIX))), skillStyleText(p.styles)].filter(Boolean).join('\n');
-    const vars = { ...projectVars(p, v), ...(forced ? { styles: p.next_style! } : {}), style_list: styleList, performance: playbookText(p.id) };
+    const vars = { ...projectVars(p, v), ...(forced ? { styles: pick! } : {}), style_list: styleList, performance: playbookText(p.id) };
     const r = await claude(ctx, template('script', vars), ['Read', 'Write'], 15 * 60_000);
     if (!r.ok) return r;
+    // Fiction: a story editor checks the script can be followed and isn't rushed; a weak one is rewritten (up to twice).
+    if (p.content_type === 'fiction') {
+      const sv = { ...vars, ...storyEditVars(p) };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        fs.rmSync(path.join(dir, 'story.json'), { force: true });
+        const e = await claude(ctx, template('story-edit', sv), ['Read', 'Write'], 10 * 60_000);
+        if (!e.ok) { if (e.usageLimited) return e; ctx.log('Story edit could not run; continuing without it'); break; }
+        const st = readJson(path.join(dir, 'story.json'));
+        if (!st) { ctx.log('Story edit wrote no result; continuing without it'); break; }
+        const sc = st.scores ?? {};
+        ctx.log(`Story edit: ${Object.entries(sc).map(([k, n]) => `${k} ${n}`).join(', ')}${st.pass ? ' — pass' : ''}`);
+        if (st.pass) break;
+        if (attempt === 2) { ctx.log('Story still below the bar after two rewrites — continuing; see story.json'); break; }
+        ctx.log('Story too hard to follow or too rushed — rewriting the script');
+        const fix = [`## Story editor's verdict on your draft`, `A first-time viewer would retell it as: "${st.retell ?? ''}"`,
+          'Rewrite `script.md` (Story section and beat table) and `metadata.json` in place. Keep the story bible and style; fix these, and prefer cutting to speeding up:',
+          ...(st.issues ?? []).map((i: string) => `- ${i}`), ...(st.fixes ?? []).map((i: string) => `- Do: ${i}`)].join('\n');
+        const r2 = await claude(ctx, template('script', { ...vars, revision: `${vars.revision}\n${fix}\n` }), ['Read', 'Write'], 15 * 60_000);
+        if (!r2.ok) return r2;
+      }
+    }
     // An independent editor scores the hook and title; a weak one is rewritten once before anyone sees it.
     const platforms = all<{ platform: string }>('SELECT DISTINCT c.platform FROM channels c JOIN project_channels pc ON pc.channel_id=c.id WHERE pc.project_id=?', p.id).map((x) => x.platform).join(' and ') || 'YouTube and Instagram';
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -120,10 +193,21 @@ async function script(ctx: StageCtx): Promise<StageResult> {
   }
   const meta = readJson(path.join(dir, 'metadata.json'));
   if (!meta?.title || !meta?.style) return { ok: false, error: 'script did not produce a valid metadata.json (title and style are required)' };
+  const lock = lockedLook(v);
+  if (lock?.style) meta.style = lock.style;
+  else if (!mock() && !styleUsable(meta.style)) {
+    fs.rmSync(path.join(dir, 'metadata.json'), { force: true });
+    return { ok: false, error: `the script chose “${meta.style}”, a style that draws with an image generator, and none is set up on this machine — retrying with another style` };
+  }
+  if (v.series_id) {
+    const parts = get<{ parts: number }>('SELECT parts FROM series WHERE id=?', v.series_id)!.parts;
+    if (!String(meta.title).includes(`${v.episode}/${parts}`)) meta.title = `${String(meta.title).trim()} (${v.episode}/${parts})`;
+  }
   run('UPDATE videos SET title=?, updated_at=? WHERE id=?', String(meta.title).slice(0, 120), now(), v.id);
   // With a shortlist of voices, keep Claude's pick if it is on the list; otherwise choose one from the list.
   const pool = p.voice ? voicePool(p) : [];
-  if (pool.length > 1 && !pool.some((x) => x.id === meta.voice)) {
+  if (lock?.voice && p.voice) meta.voice = lock.voice;   // series parts keep part 1's voice
+  else if (pool.length > 1 && !pool.some((x) => x.id === meta.voice)) {
     meta.voice = pool[Math.floor(Math.random() * pool.length)].id;
     ctx.log(`Script did not pick a voice from the shortlist — using ${meta.voice}`);
   } else if (!pool.length) delete meta.voice;
@@ -131,7 +215,7 @@ async function script(ctx: StageCtx): Promise<StageResult> {
   meta.made_with = { voice_name: p.voice_name || meta.voice || 'auto', voice_speed: p.voice_speed || 'auto', voice_style: p.voice_style, music_mood: p.music_mood,
     target_sec: p.duration_sec, focus: p.focus, production_step: p.production_step, trial: !!p.next_style };
   fs.writeFileSync(path.join(dir, 'metadata.json'), JSON.stringify(meta, null, 2));
-  if (p.next_style) run('UPDATE projects SET next_style=NULL WHERE id=?', p.id);
+  if (p.next_style && !v.series_id) run('UPDATE projects SET next_style=NULL WHERE id=?', p.id);
   return { ok: true };
 }
 
@@ -201,6 +285,7 @@ async function produce(ctx: StageCtx): Promise<StageResult> {
   fs.mkdirSync(filmDir, { recursive: true });
   run('UPDATE videos SET produce_attempts=produce_attempts+1 WHERE id=?', v.id);
   const meta = readJson(path.join(dir, 'metadata.json')) || {};
+  let said = '';   // Claude's closing message, quoted if the film is missing
 
   if (mock()) {
     ctx.log('Mock mode: rendering a test-pattern video');
@@ -226,12 +311,17 @@ async function produce(ctx: StageCtx): Promise<StageResult> {
     const r = await claude(ctx, prompt, ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'TodoWrite'],
       getSetting('produce_timeout_min', 180) * 60_000, { addDirs: [info.skill?.path ?? SKILL_DIR, LIB_DIR, ...extra.dirs] });
     if (!r.ok) return r;
+    said = r.text;
   }
 
   if (!mock() && !styleInfo(meta.style || 'any').skill) {
     // Lemo-Opuscar films: Claude builds the film; the Render step draws it.
     const missing = ['index.html', 'scenes.json', 'build.sh'].filter((f) => !fs.existsSync(path.join(filmDir, f)));
-    if (missing.length) return { ok: false, error: `the film is not ready to render: ${missing.join(', ')} missing in the film folder` };
+    if (missing.length) {
+      // Claude usually says why it stopped (for example a style it can't make here): show that, not just the missing files.
+      const why = said.replace(/\s+/g, ' ').trim();
+      return { ok: false, error: `the film is not ready to render: ${missing.join(', ')} missing in the film folder${why ? `. Claude said: ${why.slice(0, 600)}${why.length > 600 ? '…' : ''}` : ''}` };
+    }
     ctx.log('Film built — the Render step draws it next');
   }
   return { ok: true };
@@ -264,7 +354,9 @@ async function render(ctx: StageCtx): Promise<StageResult> {
     ctx.log('Picture drawn — mixing audio, adding subtitles');
     fs.rmSync(path.join(filmDir, 'film.mp4'), { force: true });
     const b = await finishFilm(filmDir, (l) => { if (/error|warn|LUFS|failed|done/i.test(l)) ctx.log(l.slice(0, 300)); });
-    if (!b.ok) return { ok: false, error: `build.sh: ${b.error}` };
+    // The picture is drawn and kept; a broken build script is the film step's code to fix, so send it back there
+    // with the error (retrying the same script would fail the same way). Only the build is redone, not the drawing.
+    if (!b.ok) return { ok: true, redo: [`The picture rendered fine, but \`build.sh\` then failed: ${b.error}. Fix \`build.sh\` and the helper scripts it runs — nothing else. Keep the scenes, \`scenes.json\` and timings exactly as they are so nothing has to be redrawn. Remember \`build.sh\` changes into the library folder, so every script must find its own files from its own location (absolute paths), never the current folder.`] };
     const film = path.join(filmDir, 'film.mp4');
     if (!fs.existsSync(film) || fs.statSync(film).mtimeMs < started) return { ok: false, error: 'build.sh finished but did not write film/film.mp4' };
   }
@@ -303,7 +395,9 @@ async function check(ctx: StageCtx): Promise<StageResult> {
   const techPass = checks.every((c) => c.ok);
 
   if (vs && duration > 0) {
-    await ffmpeg(['-i', file, '-vf', `fps=9/${duration.toFixed(2)},scale=360:-2,tile=3x3`, '-frames:v', '1', '-q:v', '4', path.join(dir, 'grid.jpg')]).catch((e) => ctx.log(`Contact sheet failed: ${e.message}`));
+    // Fiction gets a denser sheet (16 frames) so the reviewer can follow the story's scene changes.
+    const n = p.content_type === 'fiction' ? 4 : 3;
+    await ffmpeg(['-i', file, '-vf', `fps=${n * n}/${duration.toFixed(2)},scale=360:-2,tile=${n}x${n}`, '-frames:v', '1', '-q:v', '4', path.join(dir, 'grid.jpg')]).catch((e) => ctx.log(`Contact sheet failed: ${e.message}`));
   }
   if (vs && duration > 0) {
     // Six frames from the first three seconds, so the reviewer can judge the opening.
@@ -317,7 +411,7 @@ async function check(ctx: StageCtx): Promise<StageResult> {
     fs.writeFileSync(path.join(dir, 'review.json'), JSON.stringify({ pass: true, score: 7, issues: [], summary: 'Mock review: passed.' }, null, 2));
   } else {
     const platforms = all<{ platform: string }>('SELECT DISTINCT c.platform FROM channels c JOIN project_channels pc ON pc.channel_id=c.id WHERE pc.project_id=?', p.id).map((x) => x.platform);
-    const r = await claude(ctx, template('review', { platforms: platforms.join(' and ') || 'YouTube and Instagram' }), ['Read', 'Write'], 10 * 60_000);
+    const r = await claude(ctx, template('review', { platforms: platforms.join(' and ') || 'YouTube and Instagram', mode: p.content_type === 'fiction' ? fictionReview() : '' }), ['Read', 'Write'], 10 * 60_000);
     if (!r.ok) return r;
   }
   const review = readJson(path.join(dir, 'review.json'));

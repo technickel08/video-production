@@ -25,6 +25,7 @@ const app = new Hono();
 app.use('/api/*', guard);
 app.use('/files/*', guard);
 app.route('/api', api);
+app.all('/api/*', (c) => c.json({ error: `Unknown API path ${c.req.path} — is the server running the latest code? Restart it.` }, 404));
 
 app.get('/files/:videoId/*', async (c) => {
   const rel = decodeURIComponent(c.req.path.split('/').slice(3).join('/'));

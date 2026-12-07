@@ -1,14 +1,16 @@
-import { Link, useNavigate } from 'react-router-dom';
+import { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { Plus, Sparkles, Clock, Ratio, Languages } from 'lucide-react';
 import { useData } from '../live';
-import { post, put, fmtDate, type Project, type Channel } from '../api';
-import { Button, PageHeader, Empty, Toggle, useAction, toast, PlatformIcon, Badge } from '../ui';
+import { put, fmtDate, type Project, type Channel } from '../api';
+import { Button, PageHeader, Empty, Toggle, useAction, PlatformIcon, Badge } from '../ui';
+import { MakeVideoModal } from '../components';
 
 export default function Projects() {
   const { data: projects } = useData<Project[]>('/projects');
   const { data: channels } = useData<Channel[]>('/channels');
   const { busy, run } = useAction();
-  const nav = useNavigate();
+  const [makeFor, setMakeFor] = useState<number | null>(null);
   if (!projects) return null;
 
   return (
@@ -50,8 +52,7 @@ export default function Projects() {
                   <Toggle checked={p.autopilot} label="Autopilot" hint={p.autopilot ? `Up to ${p.daily_cap}/day · next slot ${fmtDate(p.next_slot, { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : 'Only makes videos when you ask'}
                     onChange={(v) => run(`ap${p.id}`, () => put(`/projects/${p.id}`, { autopilot: v }))} />
                 </div>
-                <Button className="mt-3" variant="primary" icon={<Sparkles className="size-4" />} loading={busy === `run${p.id}`}
-                  onClick={() => run(`run${p.id}`, async () => { const v = await post(`/projects/${p.id}/run`); toast('Started a new video'); nav(`/videos/${v.id}`); })}>
+                <Button className="mt-3" variant="primary" icon={<Sparkles className="size-4" />} onClick={() => setMakeFor(p.id)}>
                   Make a video now
                 </Button>
               </div>
@@ -59,6 +60,7 @@ export default function Projects() {
           })}
         </div>
       )}
+      {makeFor !== null && <MakeVideoModal projectId={makeFor} parts={projects.find((x) => x.id === makeFor)?.series_parts} open onClose={() => setMakeFor(null)} />}
     </>
   );
 }

@@ -12,6 +12,8 @@ You are the script step of an automated short-video pipeline. Nobody will answer
 ## Input
 Read `research.md` and `topics.json` in the current folder. Use only facts found there.
 
+{{mode}}
+{{series}}
 {{revision}}
 {{performance}}
 

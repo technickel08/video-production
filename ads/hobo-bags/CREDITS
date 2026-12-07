@@ -1,0 +1,12 @@
+"Operating Instructions" — a 60-second ad for the Scrunch Hobo bag, made entirely in code.
+
+Picture      Drawn in code (Canvas 2D) with the Lemo-Opuscar "Mid-century Cartoon" style engine (engine/toon.js, engine/chars.js; licence in the Lemo-Opuscar repository).
+             The bags are cartoons drawn from the owner's product photos.
+Photos       reference/bag-burgundy.jpg, bag-mint.jpg, bag-black.jpg: the owner's own product images, supplied for this ad (used cropped in the colour scene).
+             "The Scrunch Hobo" is a placeholder product name.
+Fonts        Oleo Script, Alfa Slab One, Jost — Google Fonts, SIL Open Font License 1.1 (fonts/OFL-*.txt).
+Voice        Kokoro-82M TTS (kokoro-onnx), Apache-2.0 — voice bf_emma.
+Music        Original score, generated in code (music/score.py).
+             Drums: "MuldjordKit" by Lars Muldjord (drumgizmo.org), FreePats version, licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/)
+             Samples (CC0): Karoryfer Samples / sfzinstruments, VS Chamber Orchestra: Community Edition (Versilian Studios), Versilian Community Sample Library (Versilian Studios)
+Sound FX     Synthesised procedurally (mix.py, core/audio/sfx.py).

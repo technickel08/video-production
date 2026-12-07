@@ -1,4 +1,5 @@
-import { NavLink, Outlet, Link } from 'react-router-dom';
+import { Component, type ReactNode } from 'react';
+import { NavLink, Outlet, Link, useLocation } from 'react-router-dom';
 import { LayoutDashboard, FolderKanban, Columns3, CheckCircle2, CalendarDays, Plug, Settings, Play, Pause, FlaskConical, LogOut, Brain, Puzzle, Bell } from 'lucide-react';
 import { useData, useLive } from './live';
 import { put, post } from './api';
@@ -81,8 +82,27 @@ export function Layout() {
       </header>
 
       <main className="min-w-0 flex-1 px-4 py-6 sm:px-8 lg:py-8">
-        <div className="mx-auto max-w-7xl"><Outlet /></div>
+        <div className="mx-auto max-w-7xl"><PageBoundary><Outlet /></PageBoundary></div>
       </main>
     </div>
   );
+}
+
+/** Keeps one broken page from blanking the whole app; resets when you navigate elsewhere. */
+function PageBoundary({ children }: { children: ReactNode }) {
+  return <Boundary key={useLocation().pathname}>{children}</Boundary>;
+}
+class Boundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state = { error: null as Error | null };
+  static getDerivedStateFromError(error: Error) { return { error }; }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="card p-6">
+        <div className="font-medium">This page hit an error</div>
+        <p className="mt-1 text-sm text-zinc-500">{this.state.error.message}</p>
+        <button className="mt-3 text-sm font-medium text-accent-600" onClick={() => window.location.reload()}>Reload</button>
+      </div>
+    );
+  }
 }

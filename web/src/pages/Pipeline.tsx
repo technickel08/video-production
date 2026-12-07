@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useData } from '../live';
-import { ago, type Video, type Project, type Stage } from '../api';
+import { ago, waitingText, type Video, type Project, type Stage } from '../api';
 import { PageHeader, StatusBadge, Empty } from '../ui';
-import { Poster } from '../components';
+import { Poster, PartBadge, ExperimentBadge } from '../components';
 
 const COLUMNS: { stage: Stage; label: string }[] = [
   { stage: 'research', label: 'Research' },
@@ -54,7 +54,8 @@ export default function Pipeline() {
                         {v.has_poster && <Poster video={v} className="mb-2 !aspect-video" />}
                         <div className="line-clamp-2 text-[13px] font-medium leading-snug">{v.title || v.topic || `Video #${v.id}`}</div>
                         <div className="mt-1 truncate text-[11px] text-zinc-500">{v.project_name} · {ago(v.updated_at)}</div>
-                        <div className="mt-2"><StatusBadge status={v.status} /></div>
+                        <div className="mt-2 flex flex-wrap gap-1"><StatusBadge status={v.status} />{!!v.series_parts && <PartBadge episode={v.episode!} parts={v.series_parts} />}{!!v.experiment && <ExperimentBadge />}</div>
+                        {v.waiting_for && <div className="mt-1 text-[11px] text-sky-700 dark:text-sky-300">{waitingText(v.waiting_for)}</div>}
                       </Link>
                     ))}
                   </div>

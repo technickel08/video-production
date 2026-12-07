@@ -4,10 +4,10 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ArrowLeft, Archive, ArchiveRestore, Check, RotateCcw, Trash2, ThumbsDown, ExternalLink, FileText, Image as ImageIcon, Film, Braces, Music, Square, Download, Send } from 'lucide-react';
 import { useData, useLive } from '../live';
-import { post, put, del, fileUrl, fmtDate, duration, toLocalInput, STAGE_LABEL, VISIBILITY, usageLabel, USAGE_HINT, stepsFor, REVIEW_STAGES, type VideoDetail, type Stage, type Artifact, type Visibility } from '../api';
+import { post, put, del, fileUrl, fmtDate, duration, toLocalInput, STAGE_LABEL, VISIBILITY, usageLabel, USAGE_HINT, stepsFor, REVIEW_STAGES, waitingText, type VideoDetail, type Stage, type Artifact, type Visibility } from '../api';
 import { VisibilityPicker } from './ProjectEdit';
 import { Button, StatusBadge, Modal, useAction, toast, PlatformIcon, Badge } from '../ui';
-import { StepIcon } from '../components';
+import { StepIcon, ExperimentBadge, PartBadge } from '../components';
 
 
 export default function VideoPage() {
@@ -58,11 +58,14 @@ export default function VideoPage() {
           </div>
           <h1 className="text-2xl font-semibold tracking-tight">{v.title || v.topic || 'Finding a topic…'}</h1>
           <div className="mt-2 flex flex-wrap items-center gap-2"><StatusBadge status={v.status} />
+            {v.series && <PartBadge episode={v.episode!} parts={v.series.parts} />}
+            {!!v.experiment && <ExperimentBadge />}
             {v.meta?.style && <Badge tone="accent">{v.meta.style}</Badge>}
             {v.meta?.voice && <Badge>Voice: {v.meta.voice}</Badge>}
             {['scheduled', 'ready_to_publish', 'published'].includes(v.status) && <Badge>{VISIBILITY.find((o) => o.id === v.visibility)?.label}</Badge>}
             {totalUsage > 0 && <span title={USAGE_HINT} className="cursor-help text-xs text-zinc-500">Usage ≈ {usageLabel(totalUsage)}</span>}
             {v.scheduled_at && <span className="text-xs text-zinc-500">Publishes {fmtDate(v.scheduled_at)}</span>}</div>
+          {v.custom_topic && <p className="mt-2 max-w-2xl text-sm text-zinc-500"><span className="font-medium text-zinc-700 dark:text-zinc-300">Your topic:</span> {v.custom_topic}</p>}
         </div>
         <div className="flex flex-wrap gap-2">
           {inReview && <Button variant="primary" icon={<Check className="size-4" />} loading={busy === 'continue'}
@@ -100,6 +103,16 @@ export default function VideoPage() {
           <b>{STAGE_LABEL[v.stage]} is ready for your review.</b> Read it below, then <b>Approve {STAGE_LABEL[v.stage].toLowerCase()}</b> to start {STAGE_LABEL[nextStep]}, or <b>Request changes</b> to have it redone with your feedback.
         </div>
       )}
+      {v.waiting_for && (
+        <div className="mb-4 flex flex-wrap items-center gap-3 rounded-xl bg-sky-50 px-4 py-3 text-sm text-sky-900 ring-1 ring-sky-200 dark:bg-sky-500/10 dark:text-sky-200 dark:ring-sky-500/20">
+          <span className="min-w-0 flex-1">{v.waiting_for.for === 'script'
+            ? <><b>{waitingText(v.waiting_for)}.</b> Each part’s script builds on the ones before it, so this starts as soon as part {v.waiting_for.episode}’s script is done.</>
+            : <><b>{waitingText(v.waiting_for)}.</b> Parts are made one at a time, so you can see how each one does before the next is made. Press <b>Start now</b> to make it without waiting.</>}</span>
+          {v.waiting_for.for !== 'script' && <Button size="sm" variant="primary" loading={busy === 'startnow'}
+            onClick={() => run('startnow', async () => { await post(`/videos/${v.id}/start-now`); toast(`Part ${v.episode} will start next`); })}>Start now</Button>}
+        </div>
+      )}
+      {v.series && <SeriesPanel v={v} />}
       {v.note && isWorking && <div className="mb-4 whitespace-pre-wrap rounded-xl bg-accent-50 px-4 py-3 text-sm text-accent-700 ring-1 ring-accent-100 dark:bg-accent-500/10 dark:text-accent-100 dark:ring-accent-500/20"><b>Fixing:</b>{'\n'}{v.note}</div>}
 
       {/* Steps */}
@@ -113,7 +126,7 @@ export default function VideoPage() {
                 <StepIcon state={st} />
                 <div className="min-w-0">
                   <div className="text-sm font-medium">{i + 1}. {STAGE_LABEL[s]}</div>
-                  <div className="truncate text-[11px] text-zinc-500">{last ? `${duration(last.started_at, last.finished_at)}${runs.length > 1 ? ` · ${runs.length} runs` : ''}${runs.some((r) => r.cost_usd) ? ` · ${usageLabel(runs.reduce((n, r) => n + (r.cost_usd ?? 0), 0))}` : ''}` : st === 'waiting' && s === 'approval' ? 'Waiting for you' : '—'}</div>
+                  <div className="truncate text-[11px] text-zinc-500">{last ? `${duration(last.started_at, last.finished_at)}${runs.length > 1 ? ` · ${runs.length} runs` : ''}${runs.some((r) => r.cost_usd) ? ` · ${usageLabel(runs.reduce((n, r) => n + (r.cost_usd ?? 0), 0))}` : ''}${last.model ? ` · ${modelName(last.model)}` : ''}` : st === 'waiting' && s === 'approval' ? 'Waiting for you' : '—'}</div>
                 </div>
               </button>
             );
@@ -189,6 +202,9 @@ export default function VideoPage() {
     </>
   );
 }
+
+/** "claude-sonnet-5-5" → "Sonnet 5.5"; other ids are shown as they are. */
+const modelName = (id: string) => { const m = /(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?/i.exec(id); return m ? `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] && m[3].length < 3 ? `.${m[3]}` : ''}` : id; };
 
 const REDO_HINT: Record<string, string> = {
   research: 'Pick a new topic, then a new script and film',
@@ -273,7 +289,8 @@ function StagePanel({ v, stage }: { v: VideoDetail; stage: Stage }) {
     return (
       <div className="card p-5 text-sm text-zinc-600 dark:text-zinc-300">
         {stage === 'approval' ? (
-          v.status === 'awaiting_approval' ? <>Watch the video, check the title and caption, then <b>Approve</b> to schedule it — or <b>Request changes</b> with a note and the autopilot redoes it.</>
+          v.status === 'awaiting_approval' && v.experiment ? <>This is an <b>experiment</b>: it stays here and is never published unless you choose to. Keep it, <b>Archive</b> it, or press <b>Approve</b> to publish it like any other video.</>
+          : v.status === 'awaiting_approval' ? <>Watch the video, check the title and caption, then <b>Approve</b> to schedule it — or <b>Request changes</b> with a note and the autopilot redoes it.</>
             : v.stage === 'approval' || ['research', 'script', 'production', 'produce', 'render', 'check'].includes(v.stage) ? 'This step opens when the video passes its checks.' : 'Approved.'
         ) : v.status === 'ready_to_publish' ? <>Approved, but this project has no connected channel. <Link to="/channels" className="text-accent-600 underline">Connect a channel</Link>, link it to the project, then press <b>Publish</b>.</>
           : v.posts.length ? 'See “Posts” for each platform’s status.' : 'Posts are created after approval.'}
@@ -336,7 +353,7 @@ function LogView({ v, stage, runId, live, runs, onPickRun }: { v: VideoDetail; s
         </div>
         {runs.length > 1 && (
           <select className="input h-8 w-auto py-0 text-xs" value={runId ?? ''} onChange={(e) => onPickRun(Number(e.target.value))}>
-            {runs.map((r, i) => <option key={r.id} value={r.id}>Run {i + 1} · {r.status} · {fmtDate(r.started_at, { timeStyle: 'short' })}{r.cost_usd ? ` · ${usageLabel(r.cost_usd)}` : ''}</option>)}
+            {runs.map((r, i) => <option key={r.id} value={r.id}>Run {i + 1} · {r.status} · {fmtDate(r.started_at, { timeStyle: 'short' })}{r.cost_usd ? ` · ${usageLabel(r.cost_usd)}` : ''}{r.model ? ` · ${modelName(r.model)}` : ''}</option>)}
           </select>
         )}
       </div>
@@ -371,6 +388,51 @@ function ArtifactView({ videoId, a }: { videoId: number; a: Artifact }) {
   );
 }
 
+function SeriesPanel({ v }: { v: VideoDetail }) {
+  const s = v.series!;
+  const nav = useNavigate();
+  const { busy, run } = useAction();
+  const made = s.episodes.filter((e) => e.status);
+  const canStop = made.some((e) => !['archived', 'published', 'rejected'].includes(e.status!));
+  const canResume = made.some((e) => e.status === 'archived');
+  const live = made.filter((e) => e.status === 'published' || e.status === 'scheduled').length;
+  return (
+    <div className="card mb-4 p-4">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div><span className="text-xs font-medium uppercase tracking-wide text-zinc-500">Series</span> <span className="font-semibold">{s.title}</span>
+          <span className="ml-2 text-xs text-zinc-500">Parts are made and published in order{v.episode === 1 && v.stage === 'research' ? ' · this research plans every part' : ''}</span></div>
+        <div className="flex gap-2">
+          {canStop && <Button size="sm" icon={<Square className="size-3.5" />} loading={busy === 'stop'} title="Stop work on every part and archive the parts not yet uploaded. Files are kept; Resume brings them back."
+            onClick={() => confirm(`Stop “${s.title}”? Every part that isn't uploaded yet is stopped and archived (files are kept). You can resume it later.`) && run('stop', async () => {
+              const r = await post(`/series/${s.id}/stop`);
+              toast(`Series stopped — ${r.stopped} part${r.stopped === 1 ? '' : 's'} archived${r.kept ? `, ${r.kept} already uploaded left as is` : ''}`);
+            })}>Stop series</Button>}
+          {canResume && <Button size="sm" icon={<ArchiveRestore className="size-3.5" />} loading={busy === 'resume'}
+            onClick={() => run('resume', async () => { await post(`/series/${s.id}/resume`); toast('Series resumed'); })}>Resume series</Button>}
+          <Button size="sm" variant="danger" icon={<Trash2 className="size-3.5" />} loading={busy === 'delseries'}
+            onClick={() => confirm(`Delete “${s.title}” — all ${made.length} part${made.length === 1 ? '' : 's'}, the plan and their files? This can't be undone.${live ? ` ${live} part${live === 1 ? ' is' : 's are'} scheduled or published. Posts not uploaded yet are cancelled, but anything already uploaded stays on YouTube/Instagram — including YouTube videos uploaded ahead with a publish time, which still go live unless you remove them in YouTube Studio.` : ''}`)
+              && run('delseries', async () => { await del(`/series/${s.id}`); toast('Series deleted'); nav(`/projects/${v.project_id}`); })}>Delete series</Button>
+        </div>
+      </div>
+      {s.pitch && <p className="mb-2 text-sm text-zinc-500">{s.pitch}</p>}
+      <ol className="divide-y divide-zinc-100 text-sm dark:divide-zinc-800">
+        {s.episodes.map((e) => {
+          const label = e.title || e.planned_title || (e.episode === 1 ? 'Planning…' : 'Planned when part 1’s research is done');
+          return (
+            <li key={e.episode} className={`flex items-center gap-3 py-1.5 ${e.id === v.id ? 'font-semibold' : ''}`}>
+              <span className="w-12 shrink-0 text-xs text-zinc-500">Part {e.episode}</span>
+              {e.id && e.id !== v.id ? <Link to={`/videos/${e.id}`} className="min-w-0 flex-1 truncate hover:text-accent-600">{label}</Link> : <span className="min-w-0 flex-1 truncate">{label}</span>}
+              {e.scheduled_at && ['scheduled', 'published'].includes(e.status ?? '') && <span className="hidden text-xs text-zinc-500 sm:inline">{fmtDate(e.scheduled_at)}</span>}
+              {e.waiting_for ? <span className="text-xs text-sky-700 dark:text-sky-300">{waitingText(e.waiting_for)}</span>
+                : e.status ? <StatusBadge status={e.status} /> : <span className="text-xs text-zinc-400">Not started</span>}
+            </li>
+          );
+        })}
+      </ol>
+    </div>
+  );
+}
+
 function ApproveModal({ open, onClose, v }: { open: boolean; onClose: () => void; v: VideoDetail }) {
   const [mode, setMode] = useState<'now' | 'slot' | 'custom'>('slot');
   const [vis, setVis] = useState<Visibility>(v.status === 'awaiting_approval' ? v.project.visibility ?? 'public' : v.visibility);
@@ -386,6 +448,7 @@ function ApproveModal({ open, onClose, v }: { open: boolean; onClose: () => void
           await post(`/videos/${v.id}/approve`, { visibility: vis, ...(mode === 'now' ? { now: true } : mode === 'custom' ? { scheduledAt: new Date(when).toISOString() } : {}) });
           toast(mode === 'now' ? 'Publishing now — watch “Posts” for progress' : 'Approved and scheduled'); onClose();
         })}>{mode === 'now' ? 'Approve & publish now' : 'Approve & schedule'}</Button></>}>
+      {!!v.experiment && <p className="rounded-xl bg-violet-50 p-3 text-xs text-violet-800 dark:bg-violet-500/10 dark:text-violet-200">This video was made as an experiment. Approving it publishes it to the project’s channels.</p>}
       <div><label className="label">Visibility</label><VisibilityPicker value={vis} onChange={setVis} /></div>
       <label className="label !mb-0">When</label>
       <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-zinc-200 p-3 dark:border-zinc-700">

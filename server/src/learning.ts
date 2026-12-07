@@ -10,6 +10,7 @@ import { listStyles } from './styles.ts';
 import { skillStyles } from './skills.ts';
 import { VOICE_IDS } from './voices.ts';
 import { performanceText } from './insights.ts';
+import { ownerTimeZone, zonedParts } from './tz.ts';
 
 /**
  * The learning loop for one project: measured results + what each video was → an analyst run →
@@ -28,6 +29,7 @@ export function buildDataset(projectId: number) {
   const p = getProject(projectId)!;
   const vids = all<{ id: number; title: string; topic: string }>(`SELECT DISTINCT v.id, v.title, v.topic FROM videos v JOIN posts po ON po.video_id=v.id
     WHERE v.project_id=? AND po.status='published' ORDER BY v.id`, projectId);
+  const tz = ownerTimeZone();
   const videos = vids.map((v) => {
     const dir = videoDir(projectId, v.id);
     const meta = readJson(path.join(dir, 'metadata.json')) ?? {};
@@ -40,10 +42,10 @@ export function buildDataset(projectId: number) {
         .map((m) => [m.checkpoint, { ...JSON.parse(m.data), taken_at: m.taken_at }]));
       if (chk?.duration) for (const cp of Object.values(platforms[po.platform])) if (cp.avg_view_sec != null && cp.avg_view_pct == null) cp.avg_view_pct = Math.round((cp.avg_view_sec / chk.duration) * 1000) / 10;
     }
-    const d = first ? new Date(first) : null;
+    const d = first ? zonedParts(new Date(first), tz) : null;
     return {
       id: v.id, title: meta.title || v.title, topic: v.topic, folder: dir, published_at: first,
-      weekday: d?.toLocaleDateString('en-GB', { weekday: 'short' }), hour: d?.getHours(),
+      weekday: d ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.weekday] : undefined, hour: d?.h,
       duration_sec: chk?.duration ? Math.round(chk.duration) : null, style: meta.style ?? null, tags: meta.tags ?? null,
       hook: meta.hook || hook?.hook_line || null, hook_score: hook?.hook_score ?? null, title_score: hook?.title_score ?? null, review_score: review?.score ?? null,
       made_with: meta.made_with ?? null, platforms,
@@ -55,7 +57,7 @@ export function buildDataset(projectId: number) {
     if (rows.length) (medians[plat] ??= {})[cp] = { views: median(rows.map((r) => r.views)), avg_view_pct: median(rows.map((r) => r.avg_view_pct)) };
   }
   const measured = videos.filter((v) => Object.values(v.platforms).some((x) => x['3d'] || x['24h'])).length;
-  return { project: { id: p.id, name: p.name, niche: p.niche, focus: p.focus }, generated_at: now(), published: videos.length, measured, medians, videos };
+  return { project: { id: p.id, name: p.name, niche: p.niche, focus: p.focus }, generated_at: now(), timezone: tz, published: videos.length, measured, medians, videos };
 }
 
 // ─── Playbook ────────────────────────────────────────────────────────────────

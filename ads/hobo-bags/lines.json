@@ -1,0 +1,105 @@
+[
+ {
+  "id": "l1",
+  "text": "Congratulations. You are now the owner of a bag.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb"
+ },
+ {
+  "id": "l2",
+  "text": "Please read these instructions carefully.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb"
+ },
+ {
+  "id": "l3",
+  "text": "Step one. The handle. Give it a squeeze.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb"
+ },
+ {
+  "id": "l4",
+  "text": "Soft. Ruched. It has done more crunches than you.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb",
+  "asr": "Soft-rutched, it has done more crunches than you."
+ },
+ {
+  "id": "l5",
+  "text": "Step two. The chain. Jewellery, for your bag.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb",
+  "asr": "Step 2 the chain, jewelry for your bag."
+ },
+ {
+  "id": "l6",
+  "text": "Your bag deserves nice things too.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb"
+ },
+ {
+  "id": "l7",
+  "text": "Step three. Pack the essentials.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb"
+ },
+ {
+  "id": "l8",
+  "text": "Phone. Keys. Wallet. Lipstick.",
+  "voice": "bf_emma",
+  "speed": 0.9,
+  "lang": "en-gb"
+ },
+ {
+  "id": "l9",
+  "text": "A baguette. Your bag does not judge.",
+  "voice": "bf_emma",
+  "speed": 0.92,
+  "lang": "en-gb"
+ },
+ {
+  "id": "l10",
+  "text": "Finally, the hard part. Choose a colour.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb",
+  "asr": "Finally, the hard part, choose a color."
+ },
+ {
+  "id": "l11",
+  "text": "Burgundy, for meetings. Mint, for weekends. Black, for everything else.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb",
+  "asr": "Burgundi for meetings, mint for weekends, black for everything else."
+ },
+ {
+  "id": "l12",
+  "text": "Can't decide? Then don't.",
+  "voice": "bf_emma",
+  "speed": 0.9,
+  "lang": "en-gb"
+ },
+ {
+  "id": "l13",
+  "text": "The Scrunch Hobo. Pick your colour. Or all three.",
+  "voice": "bf_emma",
+  "speed": 0.95,
+  "lang": "en-gb",
+  "asr": "The scrunch hobo pick your color or all three."
+ },
+ {
+  "id": "l14",
+  "text": "Congratulations.",
+  "voice": "bf_emma",
+  "speed": 0.9,
+  "lang": "en-gb"
+ }
+]

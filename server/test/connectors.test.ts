@@ -368,6 +368,197 @@ test('step reviews pause after research, script and production; Production is op
   m.db.setSetting('mock_mode', false);
 });
 
+test('custom-topic experiments: research keeps the topic, never auto-published, autopilot not held back', async () => {
+  m.db.setSetting('mock_mode', true);
+  m.db.run(`UPDATE videos SET status='rejected' WHERE status IN ('queued','waiting_usage')`);   // leftovers from earlier tests
+  const pid = Number(m.db.run(`INSERT INTO projects(name, niche, duration_sec, review_steps, production_step, auto_publish, autopilot, daily_cap, created_at)
+    VALUES ('E','x',2,0,0,1,1,1,?)`, new Date().toISOString()).lastInsertRowid);
+  const v = m.pipeline.createVideo(pid, { topic: '  Why octopuses have three hearts  ', experiment: true }).id as number;
+  assert.equal(m.db.getVideo(v).custom_topic, 'Why octopuses have three hearts');
+
+  // While the experiment is in flight, autopilot still starts the day's regular video.
+  m.pipeline.autopilot();
+  const regular = m.db.all(`SELECT id FROM videos WHERE project_id=? AND experiment=0`, pid);
+  assert.equal(regular.length, 1);
+  m.db.updateVideo(regular[0].id, { status: 'rejected' });
+
+  for (let i = 0; i < 8 && m.db.getVideo(v).stage !== 'approval'; i++) { await m.pipeline.tick(); await m.pipeline.renderTick(); }
+  const x = m.db.getVideo(v);
+  assert.equal(x.topic, 'Why octopuses have three hearts');
+  assert.equal(`${x.stage}/${x.status}`, 'approval/awaiting_approval');   // auto-publish is on, but experiments wait for the owner
+  m.pipeline.approve(v);                                                // the owner can still publish it by hand
+  assert.equal(m.db.getVideo(v).status, 'ready_to_publish');
+  m.db.setSetting('mock_mode', false);
+});
+
+test('mini-series projects: one plan, same style, each part waits for the last to be published unless started early', async () => {
+  m.db.setSetting('mock_mode', true);
+  m.db.run(`UPDATE videos SET status='rejected' WHERE status IN ('queued','waiting_usage')`);   // leftovers from earlier tests
+  const series = await import('../src/series.ts');
+  const pid = Number(m.db.run(`INSERT INTO projects(name, niche, duration_sec, review_steps, production_step, auto_publish, series_parts, created_at)
+    VALUES ('Ser','x',2,1,0,1,3,?)`, new Date().toISOString()).lastInsertRowid);
+  assert.throws(() => series.createSeries(pid, { parts: 1 }), /2 to/);
+  const first = m.pipeline.createVideo(pid, { topic: 'The history of zero' });   // a series project starts a series
+  assert.equal(first.episode, 1);
+  const eps = () => m.db.all(`SELECT * FROM videos WHERE series_id=? ORDER BY episode`, first.series_id);
+  const tickAll = async () => { for (let i = 0; i < 40; i++) { await m.pipeline.tick(); await m.pipeline.renderTick(); } };
+
+  await m.pipeline.tick();                                         // part 1 research = the series plan
+  assert.equal(m.db.getVideo(first.id).status, 'awaiting_review');
+  assert.deepEqual(eps().map((e: any) => e.episode), [1, 2, 3]);  // the other parts exist once planned
+  await tickAll();
+  assert.deepEqual(eps().map((e: any) => `${e.stage}/${e.status}`), ['research/awaiting_review', 'research/queued', 'research/queued']);   // they wait for part 1
+
+  m.pipeline.approveStep(first.id);                                // plan accepted
+  await tickAll();
+  assert.equal(m.db.getVideo(first.id).status, 'awaiting_review'); // part 1 script review
+  assert.equal(eps()[1].stage, 'research');                        // part 2 waits
+  m.pipeline.approveStep(first.id);
+  await tickAll();
+  // Part 1 is finished and approved (no channel, so "ready to publish"), but part 2 waits until it is published.
+  assert.equal(eps()[0].status, 'ready_to_publish');
+  assert.equal(`${eps()[1].stage}/${eps()[1].status}`, 'research/queued');
+  assert.deepEqual(series.waitingFor(eps()[1]), { episode: 1, for: 'published' });
+  m.db.updateVideo(first.id, { status: 'published' });
+  await tickAll();
+  // Part 2 skipped the research review (the plan was reviewed) and its script is now up for review.
+  assert.equal(`${eps()[1].stage}/${eps()[1].status}`, 'script/awaiting_review');
+  const meta = (v: any) => JSON.parse(fs.readFileSync(path.join(m.paths.videoDir(pid, v.id), 'metadata.json'), 'utf8'));
+  assert.match(eps()[1].title, /\(2\/3\)$/);
+  assert.equal(meta(eps()[1]).style, meta(eps()[0]).style);
+  assert.match(fs.readFileSync(path.join(m.paths.videoDir(pid, eps()[1].id), 'research.md'), 'utf8'), /Part 2 of 3/);
+
+  // Start now: part 3 no longer waits for part 2 to be published, only for its script.
+  assert.deepEqual(series.waitingFor(eps()[2]), { episode: 2, for: 'published' });
+  series.startNow(eps()[2].id);
+  assert.deepEqual(series.waitingFor(eps()[2]), { episode: 2, for: 'script' });
+  m.pipeline.approveStep(eps()[1].id); await tickAll();
+  assert.equal(eps()[1].status, 'ready_to_publish');              // part 2 done, not published...
+  assert.equal(`${eps()[2].stage}/${eps()[2].status}`, 'script/awaiting_review');   // ...yet part 3 went ahead
+  m.pipeline.approveStep(eps()[2].id); await tickAll();
+
+  // Publishing stays in order: part 3 is scheduled after part 2.
+  const [, b2, c3] = eps();
+  assert.equal(c3.status, 'ready_to_publish');
+  assert.ok(b2.scheduled_at < c3.scheduled_at);
+
+  // Autopilot: no new series while one is unfinished or enough parts are still waiting to go out.
+  m.db.run('UPDATE projects SET autopilot=1, daily_cap=5 WHERE id=?', pid);
+  m.db.run(`UPDATE videos SET status='scheduled' WHERE series_id=?`, first.series_id);
+  const count = () => m.db.all('SELECT id FROM series WHERE project_id=?', pid).length;
+  m.pipeline.autopilot(); assert.equal(count(), 1);              // 3 parts still waiting to publish
+  m.db.run(`UPDATE videos SET status='published' WHERE series_id=?`, first.series_id);
+  m.pipeline.autopilot(); assert.equal(count(), 2);              // last series out: next one starts
+  m.pipeline.autopilot(); assert.equal(count(), 2);              // ...and only one at a time
+  m.db.run(`UPDATE videos SET status='rejected' WHERE project_id=? AND status='queued'`, pid);
+  m.db.run('UPDATE projects SET autopilot=0 WHERE id=?', pid);
+
+  // Experiments are never published: the next part waits only until the previous one is finished.
+  const ex = series.createSeries(pid, { parts: 2, experiment: true });
+  const ex2 = m.db.run(`INSERT INTO videos(project_id, stage, status, series_id, episode, experiment, created_at, updated_at) VALUES (?, 'research', 'queued', ?, 2, 1, ?, ?)`, pid, ex.series_id, new Date().toISOString(), new Date().toISOString()).lastInsertRowid;
+  assert.deepEqual(series.waitingFor(m.db.getVideo(Number(ex2))), { episode: 1, for: 'finished' });
+  m.db.updateVideo(ex.id, { stage: 'approval', status: 'awaiting_approval' });
+  assert.equal(series.waitingFor(m.db.getVideo(Number(ex2))), null);
+  m.db.run(`UPDATE videos SET status='rejected' WHERE series_id=?`, ex.series_id);
+
+  const s2 = series.createSeries(pid, { parts: 2, experiment: true });
+  const [x] = m.db.all(`SELECT * FROM videos WHERE series_id=?`, s2.series_id);
+  assert.equal(x.experiment, 1);
+  m.db.updateVideo(x.id, { stage: 'approval', status: 'awaiting_approval' });
+  const y = m.db.run(`INSERT INTO videos(project_id, stage, status, series_id, episode, experiment, created_at, updated_at) VALUES (?, 'approval', 'awaiting_approval', ?, 2, 1, ?, ?)`, pid, s2.series_id, new Date().toISOString(), new Date().toISOString()).lastInsertRowid;
+  assert.throws(() => m.pipeline.approve(Number(y)), /Approve part 1 first/);
+  m.pipeline.approve(x.id);
+  assert.throws(() => m.pipeline.approve(Number(y), new Date(Date.parse(m.db.getVideo(x.id).scheduled_at) - 60_000).toISOString()), /must go out after part 1/);
+  m.pipeline.approve(Number(y));
+  m.db.setSetting('mock_mode', false);
+});
+
+test('a whole series can be stopped, resumed and deleted', async () => {
+  const series = await import('../src/series.ts');
+  const pid = Number(m.db.run(`INSERT INTO projects(name, niche, series_parts, created_at) VALUES ('SD','x',3,?)`, new Date().toISOString()).lastInsertRowid);
+  const first = m.pipeline.createVideo(pid);
+  const sid = first.series_id;
+  const at = (n: number) => m.db.all('SELECT * FROM videos WHERE series_id=? AND episode=?', sid, n)[0];
+  const mk = (n: number, status: string, stage: string) => m.db.run(`INSERT INTO videos(project_id, stage, status, series_id, episode, created_at, updated_at) VALUES (?,?,?,?,?,?,?)`, pid, stage, status, sid, n, new Date().toISOString(), new Date().toISOString());
+  m.db.updateVideo(first.id, { stage: 'done', status: 'published' });
+  mk(2, 'awaiting_review', 'script'); mk(3, 'queued', 'research');
+  assert.deepEqual(m.pipeline.stopSeries(sid), { stopped: 2, kept: 1 });   // the published part stays
+  assert.equal(at(1).status, 'published'); assert.equal(at(2).status, 'archived'); assert.equal(at(3).status, 'archived');
+  assert.deepEqual(m.pipeline.resumeSeries(sid), { resumed: 2 });
+  assert.equal(at(2).status, 'awaiting_review'); assert.equal(at(3).status, 'queued');
+  assert.deepEqual(series.waitingFor(at(3)), { episode: 2, for: 'published' });
+
+  const { api } = await import('../src/api.ts');
+  const res = await api.request(`/series/${sid}`, { method: 'DELETE' });
+  assert.equal(res.status, 200);
+  assert.equal(m.db.all('SELECT id FROM videos WHERE series_id=?', sid).length, 0);
+  assert.equal(series.getSeries(sid), undefined);
+  assert.ok(!fs.existsSync(m.paths.videoDir(pid, first.id)));
+});
+
+test('fiction projects: research writes an original story, later steps use it as the story bible', async () => {
+  const stages = await import('../src/stages.ts');
+  const series = await import('../src/series.ts');
+  const mk = (type: string, parts = 1) => Number(m.db.run(`INSERT INTO projects(name, niche, content_type, series_parts, created_at) VALUES ('F','Crime thriller fiction',?,?,?)`, type, parts, new Date().toISOString()).lastInsertRowid);
+
+  const fid = mk('fiction');
+  const fv = m.db.getVideo(m.pipeline.createVideo(fid, { topic: 'a detective who is the killer' }).id);
+  const fp = stages.researchPrompt(m.db.getProject(fid), fv, []);
+  assert.match(fp, /original fiction/);
+  assert.match(fp, /Never base the plot on a real case/);
+  assert.match(fp, /a detective who is the killer/);
+  assert.doesNotMatch(fp, /factual and checkable/);
+
+  const factual = stages.researchPrompt(m.db.getProject(mk('factual')), fv, []);
+  assert.match(factual, /factual and checkable/);
+  assert.doesNotMatch(factual, /original fiction/);
+
+  // A fiction series is planned as one story with cliffhangers, and part 2 continues where part 1 ended.
+  const sid = mk('fiction', 3);
+  const first = m.pipeline.createVideo(sid);
+  assert.match(stages.researchPrompt(m.db.getProject(sid), first, []), /plan the whole story[\s\S]*cliffhanger/);
+  const dir = m.paths.videoDir(sid, first.id);
+  fs.writeFileSync(path.join(dir, 'research.md'), '# Story bible');
+  fs.writeFileSync(path.join(dir, 'series.json'), JSON.stringify({ title: 'Night Shift', episodes: [1, 2, 3].map((n) => ({ n, title: `E${n}`, teaser: n < 3 ? `cliff ${n}` : '' })) }));
+  assert.equal(series.acceptPlan(m.db.getVideo(first.id), dir), null);
+  const part2 = m.db.all('SELECT * FROM videos WHERE series_id=? AND episode=2', first.series_id)[0];
+  const brief = series.seriesBrief({ ...part2, stage: 'script' }, 'script');
+  assert.match(brief, /pick up exactly where part 1 ended/);
+  assert.match(brief, /cliff 2/);
+  m.db.run(`UPDATE videos SET status='rejected' WHERE project_id IN (?,?)`, fid, sid);
+});
+
+test('styles that need an image generator are only offered when one is set up', async (t) => {
+  const styles = await import('../src/styles.ts');
+  const star = styles.listStyles().find((s) => s.needs_images);
+  if (!star) return t.skip('style library not installed here');
+  const plain = styles.listStyles().find((s) => !s.needs_images)!;
+  process.env.VA_IMAGE_GEN = '0';
+  try {
+    assert.doesNotMatch(styles.styleListText([]), new RegExp(`\`${star.slug}\``));
+    assert.match(styles.styleListText([]), new RegExp(`\`${plain.slug}\``));
+    assert.match(styles.styleListText([star.slug]), new RegExp(`\`${plain.slug}\``));   // only ✦ allowed: fall back to usable ones
+    assert.equal(styles.styleUsable(star.slug), false);
+    process.env.VA_IMAGE_GEN = '1';
+    assert.match(styles.styleListText([]), new RegExp(`\`${star.slug}\``));
+  } finally { delete process.env.VA_IMAGE_GEN; }
+});
+
+test('fiction rules: scope fits the length, scenes are bridged, frames stay simple, the review checks the story', async () => {
+  const f = await import('../src/fiction.ts');
+  const p60 = { duration_sec: 60, aspect_ratio: '9:16' } as any;
+  assert.deepEqual(f.storyBudget(60), { scenes: [4, 6], locations: 2, characters: 2, clues: 2, words: 102 });
+  const script = f.fictionRules('script', p60);
+  assert.match(script, /One dramatic question/);
+  assert.match(script, /Transition in/);
+  assert.match(script, /4–6 scenes/);
+  assert.match(f.fictionRules('production', p60), /one-to-one/);
+  assert.match(f.fictionRules('produce', p60), /safe zones/);
+  assert.doesNotMatch(f.fictionRules('produce', { duration_sec: 240, aspect_ratio: '16:9' } as any), /safe zones/);
+  assert.equal(f.fictionRules('check', p60), '');
+  assert.match(f.fictionReview(), /Followable/);
+});
+
 test('archive keeps a video aside and restore brings it back', async () => {
   const pid = Number(m.db.run(`INSERT INTO projects(name, niche, created_at) VALUES ('A','x',?)`, new Date().toISOString()).lastInsertRowid);
   const v = await makeFinishedVideo(pid);
